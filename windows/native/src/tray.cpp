@@ -176,6 +176,8 @@ struct Tray::Impl {
     HICON dynamic_icon{};
     UINT taskbar_created{};
     bool visible{};
+    bool v4_active{};
+    bool menu_open{};
     HKL last_shown_layout{};
     bool last_shown_enabled{true};
     bool last_shown_badge{true};
@@ -226,9 +228,10 @@ struct Tray::Impl {
         format_tip(hkl, en);
 
         visible = Shell_NotifyIconW(NIM_ADD, &icon) != FALSE;
+        v4_active = false;
         if (visible) {
             icon.uVersion = NOTIFYICON_VERSION_4;
-            Shell_NotifyIconW(NIM_SETVERSION, &icon);
+            v4_active = Shell_NotifyIconW(NIM_SETVERSION, &icon) != FALSE;
         }
         return visible;
     }
@@ -252,6 +255,8 @@ struct Tray::Impl {
     }
 
     void show_menu() noexcept {
+        if (menu_open) return;
+        menu_open = true;
         engine.remember_foreground();
         menu_target_proc = engine.last_foreground_process();
         menu_last_word = engine.last_auto_word();
@@ -264,6 +269,14 @@ struct Tray::Impl {
         const HMENU first_menu = CreatePopupMenu();
         const HMENU second_menu = CreatePopupMenu();
         if (!menu || !scope_menu || !trigger_menu || !switch_menu || !case_menu || !first_menu || !second_menu) {
+            if (menu) DestroyMenu(menu);
+            if (scope_menu) DestroyMenu(scope_menu);
+            if (trigger_menu) DestroyMenu(trigger_menu);
+            if (switch_menu) DestroyMenu(switch_menu);
+            if (case_menu) DestroyMenu(case_menu);
+            if (first_menu) DestroyMenu(first_menu);
+            if (second_menu) DestroyMenu(second_menu);
+            menu_open = false;
             return;
         }
 
@@ -376,6 +389,7 @@ struct Tray::Impl {
                                         point.x, point.y, 0, window, nullptr);
         DestroyMenu(menu);
         PostMessageW(window, WM_NULL, 0, 0);
+        menu_open = false;
 
         if (cmd != 0) {
             if (cmd == kCommandLine || cmd == kCommandChangeCase) {
@@ -511,8 +525,10 @@ bool Tray::handle(UINT message, WPARAM wparam, LPARAM lparam, LRESULT& result) n
     }
     if (message == kTrayMessage) {
         const UINT event = LOWORD(lparam);
-        if (event == WM_CONTEXTMENU || event == WM_RBUTTONUP || event == WM_LBUTTONUP ||
-            event == NIN_SELECT || event == NIN_KEYSELECT) {
+        const bool open_menu = impl_->v4_active
+                                   ? (event == WM_CONTEXTMENU || event == NIN_SELECT || event == NIN_KEYSELECT)
+                                   : (event == WM_CONTEXTMENU || event == WM_RBUTTONUP || event == WM_LBUTTONUP);
+        if (open_menu) {
             impl_->show_menu();
         }
         result = 0;

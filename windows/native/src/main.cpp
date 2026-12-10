@@ -79,6 +79,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     HANDLE single_instance = CreateMutexW(nullptr, TRUE, L"Local\\RuSwitcher");
     if (!single_instance || GetLastError() == ERROR_ALREADY_EXISTS) {
         if (HWND existing = FindWindowW(kMessageWindowClass, nullptr)) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(existing, &pid);
+            if (pid != 0) AllowSetForegroundWindow(pid);
             PostMessageW(existing, kShowSettingsMessage, 0, 0);
         }
         if (single_instance) CloseHandle(single_instance);

@@ -375,6 +375,12 @@ LRESULT CALLBACK dialog_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
 }  // namespace
 
 void SettingsDialog::show(HWND parent, HINSTANCE instance, Engine& engine, Settings& settings) noexcept {
+    if (g_dlg_ctx && g_dlg_ctx->hwnd && IsWindow(g_dlg_ctx->hwnd)) {
+        ShowWindow(g_dlg_ctx->hwnd, SW_RESTORE);
+        SetForegroundWindow(g_dlg_ctx->hwnd);
+        return;
+    }
+
     DialogContext ctx{engine, settings};
     g_dlg_ctx = &ctx;
 
