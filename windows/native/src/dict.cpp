@@ -1,5 +1,8 @@
 #include "dict.h"
 
+#include "brand_words.h"
+#include "freq_dict.h"
+
 #include <spellcheck.h>
 #include <wrl/client.h>
 
@@ -13,7 +16,101 @@ namespace {
 
 ComPtr<ISpellCheckerFactory> g_factory;
 bool g_factory_attempted = false;
-std::unordered_map<std::wstring, ComPtr<ISpellChecker>> g_checkers;
+
+struct CheckerEntry {
+    ComPtr<ISpellChecker> checker;
+    bool reliable{false};
+};
+
+std::unordered_map<std::wstring, CheckerEntry> g_checkers;
+
+LANGID lang_from_tag(const wchar_t* tag) noexcept {
+    if (!tag) return 0;
+    if (wcsncmp(tag, L"ru", 2) == 0) return LANG_RUSSIAN;
+    if (wcsncmp(tag, L"en", 2) == 0) return LANG_ENGLISH;
+    if (wcsncmp(tag, L"uk", 2) == 0) return LANG_UKRAINIAN;
+    if (wcsncmp(tag, L"be", 2) == 0) return LANG_BELARUSIAN;
+    if (wcsncmp(tag, L"he", 2) == 0) return LANG_HEBREW;
+    if (wcsncmp(tag, L"de", 2) == 0) return LANG_GERMAN;
+    if (wcsncmp(tag, L"fr", 2) == 0) return LANG_FRENCH;
+    if (wcsncmp(tag, L"es", 2) == 0) return LANG_SPANISH;
+    return 0;
+}
+
+bool is_latin_letter(wchar_t c) noexcept {
+    return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+           (c >= 0x00C0 && c <= 0x024F);
+}
+
+bool is_cyrillic_letter(wchar_t c) noexcept {
+    return (c >= 0x0400 && c <= 0x04FF);
+}
+
+bool is_hebrew_letter(wchar_t c) noexcept {
+    return (c >= 0x0590 && c <= 0x05FF);
+}
+
+// Critical Windows ISpellChecker guard:
+// Windows ru-RU ISpellChecker accepts Latin tokens ("ssh", "git", "qwerty") and
+// both en-US & ru-RU split on punctuation ("k.lb", "f[[f[f", "dc`") as VALID!
+// We MUST enforce clean word shape + matching script before trusting ISpellChecker.
+bool matches_tag_script(std::wstring_view word, const wchar_t* lang_tag) noexcept {
+    if (word.empty() || !lang_tag) return false;
+    const LANGID lang = lang_from_tag(lang_tag);
+    if (!lang) return true;
+
+    const auto is_script_letter = [lang](wchar_t c) noexcept -> bool {
+        if (lang == LANG_RUSSIAN || lang == LANG_UKRAINIAN || lang == LANG_BELARUSIAN)
+            return is_cyrillic_letter(c);
+        if (lang == LANG_HEBREW)
+            return is_hebrew_letter(c);
+        return is_latin_letter(c);
+    };
+
+    if (!is_script_letter(word.front()) || !is_script_letter(word.back())) return false;
+    bool prev_joiner = false;
+    for (wchar_t c : word) {
+        if (is_script_letter(c)) {
+            prev_joiner = false;
+            continue;
+        }
+        // Single internal apostrophe or hyphen only ("don't", "что-то").
+        if ((c == L'\'' || c == L'\u2019' || c == L'-') && !prev_joiner) {
+            prev_joiner = true;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+WordStatus raw_spell_check(ISpellChecker* checker, std::wstring_view word) noexcept {
+    if (!checker || word.empty()) return WordStatus::Unknown;
+    std::wstring null_term(word);
+    ComPtr<IEnumSpellingError> errors;
+    HRESULT hr = checker->Check(null_term.c_str(), &errors);
+    if (FAILED(hr) || !errors) return WordStatus::Unknown;
+
+    ComPtr<ISpellingError> error;
+    hr = errors->Next(&error);
+    if (hr == S_FALSE && !error) return WordStatus::Valid;
+    if (hr == S_OK && error) return WordStatus::Invalid;
+    return WordStatus::Unknown;
+}
+
+bool self_test_checker(ISpellChecker* checker, const wchar_t* lang_tag) noexcept {
+    const LANGID lang = lang_from_tag(lang_tag);
+    if (lang == LANG_RUSSIAN || lang == LANG_UKRAINIAN || lang == LANG_BELARUSIAN) {
+        // Must reject obvious Cyrillic gibberish (lowercase, since Windows skips ALL-CAPS).
+        return raw_spell_check(checker, L"\u0430\u0430\u0430\u0430\u0430\u0430\u0430") == WordStatus::Invalid &&
+               raw_spell_check(checker, L"\u0430\u0431\u0430\u0431\u0430\u0431\u0430") == WordStatus::Invalid;
+    }
+    if (lang == LANG_ENGLISH || lang == LANG_GERMAN || lang == LANG_FRENCH || lang == LANG_SPANISH) {
+        return raw_spell_check(checker, L"xxxxxxx") == WordStatus::Invalid &&
+               raw_spell_check(checker, L"xyxyxyx") == WordStatus::Invalid;
+    }
+    return true;
+}
 
 void init_factory() noexcept {
     if (g_factory_attempted) return;
@@ -25,38 +122,49 @@ void init_factory() noexcept {
     }
 }
 
-ComPtr<ISpellChecker> get_checker(const wchar_t* lang_tag) noexcept {
-    if (!lang_tag) return nullptr;
+CheckerEntry get_checker_entry(const wchar_t* lang_tag) noexcept {
+    if (!lang_tag) return {};
     init_factory();
-    if (!g_factory) return nullptr;
+    if (!g_factory) return {};
 
     const std::wstring key(lang_tag);
     auto it = g_checkers.find(key);
     if (it != g_checkers.end()) return it->second;
 
+    CheckerEntry entry{};
     BOOL supported = FALSE;
     HRESULT hr = g_factory->IsSupported(lang_tag, &supported);
-    if (FAILED(hr) || !supported) {
-        g_checkers[key] = nullptr;
-        return nullptr;
+    if (SUCCEEDED(hr) && supported) {
+        ComPtr<ISpellChecker> checker;
+        hr = g_factory->CreateSpellChecker(lang_tag, &checker);
+        if (SUCCEEDED(hr) && checker && self_test_checker(checker.Get(), lang_tag)) {
+            entry.checker = checker;
+            entry.reliable = true;
+        }
     }
 
-    ComPtr<ISpellChecker> checker;
-    hr = g_factory->CreateSpellChecker(lang_tag, &checker);
-    if (FAILED(hr) || !checker) {
-        g_checkers[key] = nullptr;
-        return nullptr;
-    }
-
-    g_checkers[key] = checker;
-    return checker;
+    g_checkers[key] = entry;
+    return entry;
 }
 
 }  // namespace
 
+void Dict::warm_up() noexcept {
+    FreqDict::warm_up();
+    get_checker_entry(L"en-US");
+    get_checker_entry(L"ru-RU");
+}
+
 bool Dict::is_available() noexcept {
     init_factory();
-    return g_factory != nullptr;
+    return g_factory != nullptr || FreqDict::is_supported(LANG_ENGLISH);
+}
+
+bool Dict::is_available(HKL layout) noexcept {
+    const wchar_t* tag = get_lang_tag(layout);
+    if (!tag) return false;
+    if (get_checker_entry(tag).reliable) return true;
+    return FreqDict::is_supported(lang_from_tag(tag));
 }
 
 const wchar_t* Dict::get_lang_tag(HKL layout) noexcept {
@@ -69,26 +177,68 @@ const wchar_t* Dict::get_lang_tag(HKL layout) noexcept {
     if (lang == LANG_GERMAN) return L"de-DE";
     if (lang == LANG_FRENCH) return L"fr-FR";
     if (lang == LANG_SPANISH) return L"es-ES";
-    return L"en-US";
+    return nullptr;
 }
 
 bool Dict::is_valid_word(std::wstring_view word, HKL layout) noexcept {
-    return is_valid_word(word, get_lang_tag(layout));
+    return word_status(word, layout) == WordStatus::Valid;
 }
 
 bool Dict::is_valid_word(std::wstring_view word, const wchar_t* lang_tag) noexcept {
-    if (word.empty()) return false;
-    auto checker = get_checker(lang_tag);
-    if (!checker) return false;
+    return word_status(word, lang_tag) == WordStatus::Valid;
+}
 
-    std::wstring null_term(word);
-    ComPtr<IEnumSpellingError> errors;
-    HRESULT hr = checker->Check(null_term.c_str(), &errors);
-    if (FAILED(hr) || !errors) return false;
+WordStatus Dict::word_status(std::wstring_view word, HKL layout) noexcept {
+    return word_status(word, get_lang_tag(layout));
+}
 
-    ComPtr<ISpellingError> error;
-    hr = errors->Next(&error);
-    return (hr == S_FALSE || error == nullptr);
+WordStatus Dict::word_status(std::wstring_view word, const wchar_t* lang_tag) noexcept {
+    if (word.empty()) return WordStatus::Invalid;
+    if (!lang_tag) return WordStatus::Unknown;
+    // Reject wrong-script or punctuation-corrupted words immediately!
+    if (!matches_tag_script(word, lang_tag)) return WordStatus::Invalid;
+
+    const auto entry = get_checker_entry(lang_tag);
+    if (entry.reliable && entry.checker) {
+        return raw_spell_check(entry.checker.Get(), word);
+    }
+
+    // Offline fallback when Windows Spell Checking pack isn't installed for this language.
+    const LANGID lang = lang_from_tag(lang_tag);
+    if (FreqDict::is_supported(lang)) {
+        if (word.size() < 3) return WordStatus::Unknown;
+        return FreqDict::contains(word, lang) ? WordStatus::Valid : WordStatus::Invalid;
+    }
+    return WordStatus::Unknown;
+}
+
+bool Dict::is_valid_word_or_name(std::wstring_view lower_word, HKL layout) noexcept {
+    if (word_status(lower_word, layout) == WordStatus::Valid) return true;
+    // Proper nouns known only capitalized by the system dictionary (Яндекс, Авито, Петербург).
+    // Strictly pure letters and >= 4 chars (upstream 3.5.0b e571e8d).
+    if (lower_word.size() < 4) return false;
+    for (wchar_t c : lower_word) {
+        if (!IsCharAlphaW(c)) return false;
+    }
+    std::wstring capitalized(lower_word);
+    CharUpperBuffW(capitalized.data(), 1);
+    return word_status(capitalized, layout) == WordStatus::Valid;
+}
+
+bool Dict::is_valid_target(std::wstring_view lower_word, HKL layout) noexcept {
+    if (lower_word.empty()) return false;
+    const wchar_t* tag = get_lang_tag(layout);
+    if (!tag || !matches_tag_script(lower_word, tag)) return false;
+
+    const LANGID lang = lang_from_tag(tag);
+    if (lang == LANG_ENGLISH && lower_word.size() >= 4 && is_brand_word(lower_word)) {
+        return true;
+    }
+    if (lower_word.size() >= 3 && FreqDict::is_supported(lang) &&
+        FreqDict::contains(lower_word, lang)) {
+        return true;
+    }
+    return is_valid_word_or_name(lower_word, layout);
 }
 
 }  // namespace ruswitcher

@@ -1,0 +1,25 @@
+Generated instant_tables.h data: Creative Commons Attribution-ShareAlike 4.0
+International (CC BY-SA 4.0), https://creativecommons.org/licenses/by-sa/4.0/
+
+Attribution: FrequencyWords by Hermit Dave,
+https://github.com/hermitdave/FrequencyWords, based on OpenSubtitles 2018,
+http://opus.nlpl.eu/OpenSubtitles2018.php . See also repository dicts/LICENSE.
+
+Input word packs: RuSwitcher, revision
+1f16aa0ea4cd9b99eb5b73fa2e65f781119ae5e7 (public pinned manifest retrieved
+2026-10-07 from https://raw.githubusercontent.com/rashn/RuSwitcher/1f16aa0ea4cd9b99eb5b73fa2e65f781119ae5e7/dicts/manifest.json).
+Pack SHA256 values are embedded in generate_instant_tables.py and generated header.
+EN: 30000 words, RU: 50000 words; filtered/sorted/compressed by RuSwitcher.
+The pinned bytes, not a moving upstream master URL, define this corpus.
+
+Changes: deterministic 80/10/10 train/dev/test partition before model building;
+only training words generate anchored ngram presence bits and 3..5-letter
+prefix Bloom bits. Output is an approximate compact classifier, not a word list.
+Tables/data remain CC BY-SA 4.0, including adaptations. Code in instant_switch,
+generator and evaluator uses the repository MIT license, not this data license.
+
+Evaluation limitations: word packs are subtitle-derived, not a representative
+developer vocabulary. Both tables derive from the SAME training corpus and are
+NOT independent statistical models. Bloom collisions may veto correct switches
+but can also admit wrong destination prefixes; no universal conservatism claim.
+Observed finite-corpus rates are not a real-world false-positive guarantee.

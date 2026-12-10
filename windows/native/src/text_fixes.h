@@ -1,10 +1,14 @@
 #pragma once
 
 #include <windows.h>
+
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "dict.h"
 
 namespace ruswitcher {
 
@@ -15,39 +19,65 @@ struct TypedKey {
     bool caps{};
 };
 
-// Fixes two initial capital letters: "КОгда" -> "Когда", "ПРивет" -> "Привет", "TWo" -> "Two".
-// Only triggers if word has at least 3 letters, first two are uppercase, rest are lowercase,
-// and the lowercased candidate is confirmed as a valid word by the dictionary or brand list.
-// Excludes plural acronyms like "IDs", "PCs".
+struct AutoConvertPlan {
+    bool should_convert{false};
+    std::size_t core_length{0};
+    std::wstring replacement;
+};
+
+// Fixes two initial capitals typed by holding Shift too long (e.g. "ПРивет" -> "Привет").
 std::optional<std::wstring> fix_two_caps(std::wstring_view word, HKL layout, bool check_dict = true);
 
-// Fixes numbers typed with dot/comma in wrong layout: "1ю8" -> "1.8", "5б2" -> "5,2".
-// Checks if punctuation between digits was typed as letter in current layout but translates
-// to '.' or ',' in the other layout.
-std::optional<std::wstring> fix_number(const std::vector<TypedKey>& keys, std::wstring_view typed, HKL other_layout);
+// Fixes dot/comma typed in the wrong layout between digits (e.g. "1ю8" -> "1.8", "5б2" -> "5,2").
+std::optional<std::wstring> fix_number(const std::vector<TypedKey>& keys, std::wstring_view typed,
+                                       HKL other_layout);
 
-// Cycles the case of text: lower -> UPPER -> Title -> lower.
+// Cycles case: lowercase -> UPPERCASE -> Title Case -> lowercase.
 std::wstring next_case(std::wstring_view text);
 
-// Checks if character is in Cyrillic script.
-bool is_cyrillic_char(wchar_t c) noexcept;
-
-// Checks if character is in Latin script.
-bool is_latin_char(wchar_t c) noexcept;
-
-// Checks whether string consists entirely of letters (or apostrophe/single quote).
-bool is_word_text(std::wstring_view text) noexcept;
-
-// Determines whether typed word should be auto-converted to converted word.
-// Checks length (>= 3), valid word/brand in target dictionary, invalid in source dictionary,
-// acronym/caps/code exclusion, and allows punctuation keys for Cyrillic letters (e.g. '[', ']', ';', etc.).
-bool should_auto_convert(std::wstring_view typed, std::wstring_view converted,
-                         HKL source, HKL target, bool caps = false) noexcept;
-
-// Bidirectionally converts text between two layouts (Layout 1 <-> Layout 2) in a single pass.
-// Each Latin character is converted to Cyrillic, and each Cyrillic character is converted to Latin.
-// If layouts are null, falls back to the canonical EN (QWERTY) <-> RU (ЙЦУКЕН) mapping.
+// Bidirectional EN <-> RU character conversion (maps each character by script/layout).
 std::wstring convert_text_bidirectional(std::wstring_view text, HKL layout1 = nullptr, HKL layout2 = nullptr);
 
-}  // namespace ruswitcher
+// Smart selection conversion (upstream 3.5.1 SmartConvert parity):
+// keeps valid words when mixing valid + mistyped tokens, flips all when uniform,
+// preserves mixed-script tokens bidirectionally.
+std::wstring convert_selection_smart(std::wstring_view text, HKL layout1, HKL layout2);
 
+bool is_cyrillic_char(wchar_t c) noexcept;
+bool is_latin_char(wchar_t c) noexcept;
+bool is_word_text(std::wstring_view text) noexcept;
+
+// Upstream #54 / #51: pure word shape (letters, optional single internal apostrophe or hyphen).
+bool is_word_shape(std::wstring_view text) noexcept;
+
+// Curated built-in developer/CLI/internet-slang tokens never auto-converted.
+bool is_built_in_never_convert(std::wstring_view word) noexcept;
+
+// Audited collision-closed 2-letter ShortWords (upstream 3.5.1 parity).
+bool is_common_short_word_for_layout(std::wstring_view lower_word, HKL layout) noexcept;
+
+// Core auto-convert decision (upstream 3.5.1 LayoutDetector.decide parity).
+bool should_auto_convert(std::wstring_view typed, std::wstring_view converted,
+                         HKL source, HKL target, bool caps,
+                         WordStatus (*checker)(std::wstring_view, HKL) noexcept = &Dict::word_status) noexcept;
+
+// Full word-end auto-convert plan: trailing punctuation split (#15), ambiguity walk (#35),
+// Russian-habit punctuation translation (#41), proper nouns (e571e8d), never-convert check.
+AutoConvertPlan plan_auto_convert(
+    std::wstring_view typed, std::wstring_view converted,
+    HKL source, HKL target, bool caps,
+    bool (*never_convert_fn)(std::wstring_view, void*) noexcept = nullptr,
+    void* never_convert_ctx = nullptr,
+    WordStatus (*checker)(std::wstring_view, HKL) noexcept = &Dict::word_status);
+
+// Determines confirmed language of a completed word for short-word context tracking.
+HKL context_word_language(std::wstring_view word, HKL first, HKL second,
+                          WordStatus (*checker)(std::wstring_view, HKL) noexcept = &Dict::word_status) noexcept;
+
+// Decides 2-letter context-sensitive conversion (ShortWordMode).
+bool should_convert_short_word(std::wstring_view typed, std::wstring_view converted,
+                               HKL source, HKL target, HKL left_context, HKL right_context,
+                               bool require_right, bool caps_lock,
+                               WordStatus (*checker)(std::wstring_view, HKL) noexcept = &Dict::word_status) noexcept;
+
+}  // namespace ruswitcher
