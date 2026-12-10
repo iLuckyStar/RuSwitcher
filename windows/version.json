@@ -1,5 +1,5 @@
 {
-  "sha256": "5c81f80316f16646a59ffaa00292dd0c638e5de0571276f3a3d38a0a37845882",
+  "sha256": "4d16075a232ca34b310c3a8bc663ff87857cfb41a326c65c81248c2d3c82754c",
   "url": "https://github.com/iLuckyStar/RuSwitcher/releases/tag/win-v1.0.1",
   "version": "1.0.1",
   "notes": "v1.0.1 hotfix: Windows 11 tray left-click (NIN_SELECT/NIN_KEYSELECT), crisp 32x32 GdiFlush tray badge icon, and re-launching RuSwitcher.exe opens Settings dialog directly."
