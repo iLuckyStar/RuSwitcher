@@ -1,7 +1,8 @@
 #include "clipboard.h"
+#include "input_safety.h"
 
-#include <windows.h>
-#include <cstdint>
+#include <algorithm>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -9,10 +10,72 @@ namespace ruswitcher {
 namespace {
 
 constexpr ULONG_PTR kInjectedMarker = 0x52555357;
+constexpr SIZE_T kMaxSnapshotBytes = 32 * 1024 * 1024;
+constexpr DWORD kPasteHoldMs = 95;
+constexpr DWORD kCopyTimeoutMs = 180;
 
 struct SavedClipboardFormat {
     UINT format{};
-    std::vector<uint8_t> data;
+    HGLOBAL handle{};
+    SavedClipboardFormat(UINT id, HGLOBAL data) noexcept : format(id), handle(data) {}
+    SavedClipboardFormat(const SavedClipboardFormat&) = delete;
+    SavedClipboardFormat& operator=(const SavedClipboardFormat&) = delete;
+    SavedClipboardFormat(SavedClipboardFormat&& other) noexcept
+        : format(other.format), handle(std::exchange(other.handle, nullptr)) {}
+    ~SavedClipboardFormat() {
+        if (handle) GlobalFree(handle);
+    }
+};
+
+// GDI handles and owner-drawn private formats cannot be copied as raw HGLOBAL memory;
+// images survive via CF_DIB / CF_DIBV5 and rich text survives via registered formats (>= 0xC000).
+bool is_cloneable_memory_format(UINT format) noexcept {
+    switch (format) {
+        case CF_TEXT:
+        case CF_OEMTEXT:
+        case CF_UNICODETEXT:
+        case CF_LOCALE:
+        case CF_DIB:
+        case CF_DIBV5:
+        case CF_HDROP:
+        case CF_DIF:
+        case CF_SYLK:
+        case CF_TIFF:
+        case CF_RIFF:
+        case CF_WAVE:
+            return true;
+        default:
+            return format >= 0xC000 && format <= 0xFFFF;
+    }
+}
+
+bool valid_owner(HWND owner) noexcept {
+    return owner && IsWindow(owner) &&
+           GetWindowThreadProcessId(owner, nullptr) == GetCurrentThreadId();
+}
+
+struct ClipboardLock {
+    bool opened = false;
+    ~ClipboardLock() {
+        if (opened) CloseClipboard();
+    }
+    bool open(HWND owner) noexcept {
+        if (!valid_owner(owner)) return false;
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            if (OpenClipboard(owner)) {
+                opened = true;
+                return true;
+            }
+            sleep_precise_ms(4 + static_cast<DWORD>(attempt * 3));
+        }
+        return false;
+    }
+    bool close() noexcept {
+        if (!opened) return true;
+        if (!CloseClipboard()) return false;
+        opened = false;
+        return true;
+    }
 };
 
 INPUT key_input(WORD vk, DWORD flags) noexcept {
@@ -24,192 +87,264 @@ INPUT key_input(WORD vk, DWORD flags) noexcept {
     return input;
 }
 
-bool send_copy_chord() noexcept {
-    const BYTE scan = static_cast<BYTE>(
-        MapVirtualKeyExW('C', MAPVK_VK_TO_VSC, GetKeyboardLayout(0)));
-    keybd_event(VK_LCONTROL, 0x1D, KEYEVENTF_EXTENDEDKEY, kInjectedMarker);
-    keybd_event('C', scan, 0, kInjectedMarker);
-    keybd_event('C', scan, KEYEVENTF_KEYUP, kInjectedMarker);
-    keybd_event(VK_LCONTROL, 0x1D, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
-                kInjectedMarker);
-    return true;
-}
-
-void wait_for_modifiers_released() noexcept {
-    const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
-                      (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 ||
-                      (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
-                      (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
-                      (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
-    if (!down) return;
-
-    const ULONGLONG deadline = GetTickCount64() + 60;
-    while (GetTickCount64() < deadline) {
-        const bool still_down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
-                               (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 ||
-                               (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
-                               (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
-                               (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
-        if (!still_down) break;
-        Sleep(2);
-    }
-}
-
-bool read_unicode_text(std::wstring& text) noexcept {
-    if (!OpenClipboard(nullptr)) return false;
-    bool copied = false;
-    if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
-        const HANDLE handle = GetClipboardData(CF_UNICODETEXT);
-        const auto* value = handle ? static_cast<const wchar_t*>(GlobalLock(handle)) : nullptr;
-        if (value) {
-            text.assign(value);
-            GlobalUnlock(handle);
-            copied = !text.empty();
-        }
-    }
-    CloseClipboard();
-    return copied;
-}
-
-bool wait_for_text(DWORD initial_sequence, DWORD timeout_ms, std::wstring& text) noexcept {
-    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
-    while (GetTickCount64() < deadline) {
-        if (GetClipboardSequenceNumber() != initial_sequence && read_unicode_text(text)) return true;
-        Sleep(3);
+bool send_ctrl_chord(WORD key, UINT* inserted = nullptr) noexcept {
+    if (inserted) *inserted = 0;
+    INPUT inputs[] = {
+        key_input(VK_LCONTROL, 0),
+        key_input(key, 0),
+        key_input(key, KEYEVENTF_KEYUP),
+        key_input(VK_LCONTROL, KEYEVENTF_KEYUP),
+    };
+    const UINT sent = SendInput(4, inputs, sizeof(INPUT));
+    if (inserted) *inserted = sent;
+    if (sent == 4) return true;
+    if (sent > 0) {
+        INPUT releases[2]{};
+        UINT count = 0;
+        if (sent == 2) releases[count++] = key_input(key, KEYEVENTF_KEYUP);
+        releases[count++] = key_input(VK_LCONTROL, KEYEVENTF_KEYUP);
+        SendInput(count, releases, sizeof(INPUT));
     }
     return false;
+}
+
+HGLOBAL clone_memory(const void* data, SIZE_T bytes) noexcept {
+    HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!handle) return nullptr;
+    void* destination = GlobalLock(handle);
+    if (!destination) {
+        GlobalFree(handle);
+        return nullptr;
+    }
+    CopyMemory(destination, data, bytes);
+    GlobalUnlock(handle);
+    return handle;
 }
 
 }  // namespace
 
 struct ClipboardSnapshot::Impl {
-    std::vector<SavedClipboardFormat> items;
-    bool captured{};
+    HWND owner;
+    std::vector<SavedClipboardFormat> formats;
+    DWORD sequence = 0;
+    bool captured = false;
+    bool changed = false;
+    bool paste_pending = false;
+    ULONGLONG paste_sent_at = 0;
+
+    explicit Impl(HWND window) noexcept : owner(window) {}
+
+    bool sequence_matches() const noexcept {
+        return captured && sequence != 0 && GetClipboardSequenceNumber() == sequence;
+    }
 };
 
-ClipboardSnapshot::ClipboardSnapshot() noexcept : impl_(new Impl) {}
+ClipboardSnapshot::ClipboardSnapshot(HWND owner,
+                                     const std::atomic<std::uint64_t>* frontier,
+                                     std::uint64_t expected) noexcept
+    : impl_(new (std::nothrow) Impl(owner)), frontier_(frontier), expected_(expected) {}
+
 ClipboardSnapshot::~ClipboardSnapshot() { delete impl_; }
 
+bool ClipboardSnapshot::current_input() const noexcept {
+    return !frontier_ || frontier_->load(std::memory_order_acquire) == expected_;
+}
+
 bool ClipboardSnapshot::capture() noexcept {
-    impl_->items.clear();
+    if (!impl_) return false;
     impl_->captured = false;
+    impl_->changed = false;
+    impl_->paste_pending = false;
+    impl_->formats.clear();
 
-    bool opened = false;
-    for (int attempt = 0; attempt < 8; ++attempt) {
-        if (OpenClipboard(nullptr)) {
-            opened = true;
-            break;
+    ClipboardLock lock;
+    if (!lock.open(impl_->owner)) return false;
+
+    try {
+        std::vector<SavedClipboardFormat> formats;
+        SIZE_T total = 0;
+        UINT format = 0;
+        for (;;) {
+            SetLastError(ERROR_SUCCESS);
+            format = EnumClipboardFormats(format);
+            if (!format) {
+                if (GetLastError() != ERROR_SUCCESS) return false;
+                break;
+            }
+            // Skip non-memory GDI/owner-drawn formats (CF_BITMAP, CF_ENHMETAFILE, etc.)
+            // instead of aborting: images survive via CF_DIB/CF_DIBV5.
+            if (!is_cloneable_memory_format(format)) continue;
+
+            HANDLE source = GetClipboardData(format);
+            if (!source) continue;  // Delayed-render format that declined to render; skip safely.
+            const SIZE_T bytes = GlobalSize(source);
+            if (!bytes || bytes > kMaxSnapshotBytes - total) continue;
+
+            const void* data = GlobalLock(source);
+            if (!data) continue;
+            HGLOBAL copy = clone_memory(data, bytes);
+            GlobalUnlock(source);
+            if (!copy) continue;
+
+            formats.emplace_back(format, copy);
+            total += bytes;
         }
-        Sleep(5 + attempt * 5);
+
+        const DWORD seq = GetClipboardSequenceNumber();
+        if (!lock.close()) return false;
+        impl_->formats = std::move(formats);
+        impl_->sequence = seq;
+        impl_->captured = true;
+        return true;
+    } catch (...) {
+        return false;
     }
-    if (!opened) return false;
-
-    UINT format = 0;
-    while ((format = EnumClipboardFormats(format)) != 0) {
-        // Skip GDI handle formats that cannot be serialized through GlobalSize/GlobalLock
-        if (format == CF_BITMAP || format == CF_METAFILEPICT || format == CF_ENHMETAFILE || format == CF_PALETTE) {
-            continue;
-        }
-        HANDLE handle = GetClipboardData(format);
-        if (!handle) continue;
-
-        SIZE_T size = GlobalSize(handle);
-        if (size == 0) continue;
-
-        const void* ptr = GlobalLock(handle);
-        if (!ptr) continue;
-
-        SavedClipboardFormat item;
-        item.format = format;
-        item.data.resize(size);
-        CopyMemory(item.data.data(), ptr, size);
-        GlobalUnlock(handle);
-
-        impl_->items.push_back(std::move(item));
-    }
-
-    CloseClipboard();
-    impl_->captured = true;
-    return true;
 }
 
 bool ClipboardSnapshot::restore() noexcept {
-    if (!impl_->captured) return false;
+    if (!impl_ || !impl_->captured) return false;
 
-    bool opened = false;
-    for (int attempt = 0; attempt < 8; ++attempt) {
-        if (OpenClipboard(nullptr)) {
-            opened = true;
-            break;
+    if (impl_->paste_pending) {
+        const ULONGLONG elapsed = GetTickCount64() - impl_->paste_sent_at;
+        if (elapsed < kPasteHoldMs) {
+            sleep_precise_ms(static_cast<DWORD>(kPasteHoldMs - elapsed));
         }
-        Sleep(5 + attempt * 5);
-    }
-    if (!opened) return false;
-
-    EmptyClipboard();
-
-    for (const auto& item : impl_->items) {
-        if (item.data.empty()) continue;
-        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, item.data.size());
-        if (!hMem) continue;
-        void* ptr = GlobalLock(hMem);
-        if (ptr) {
-            CopyMemory(ptr, item.data.data(), item.data.size());
-            GlobalUnlock(hMem);
-            if (!SetClipboardData(item.format, hMem)) {
-                GlobalFree(hMem);
-            }
-        } else {
-            GlobalFree(hMem);
-        }
+        impl_->paste_pending = false;
     }
 
-    CloseClipboard();
-    impl_->captured = false;
-    return true;
-}
-
-bool copy_current_selection(std::wstring& text) noexcept {
-    text.clear();
-    wait_for_modifiers_released();
-    const DWORD sequence = GetClipboardSequenceNumber();
-    if (!send_copy_chord()) return false;
-    return wait_for_text(sequence, 45, text);
-}
-
-bool paste_text(const std::wstring& text) noexcept {
-    bool opened = false;
-    for (int attempt = 0; attempt < 8; ++attempt) {
-        if (OpenClipboard(nullptr)) {
-            opened = true;
-            break;
-        }
-        Sleep(5 + attempt * 5);
+    if (!impl_->changed) {
+        impl_->captured = false;
+        return true;
     }
-    if (!opened) return false;
 
-    EmptyClipboard();
-    const std::size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    if (!handle) {
-        CloseClipboard();
+    // Do not overwrite if user or another app placed brand new clipboard content afterwards.
+    if (!impl_->sequence_matches()) {
+        impl_->captured = false;
+        impl_->changed = false;
         return false;
     }
-    void* ptr = GlobalLock(handle);
-    if (ptr) {
-        CopyMemory(ptr, text.c_str(), bytes);
-        GlobalUnlock(handle);
-        SetClipboardData(CF_UNICODETEXT, handle);
-    }
-    CloseClipboard();
 
-    const BYTE scan = static_cast<BYTE>(
-        MapVirtualKeyExW('V', MAPVK_VK_TO_VSC, GetKeyboardLayout(0)));
-    keybd_event(VK_LCONTROL, 0x1D, KEYEVENTF_EXTENDEDKEY, kInjectedMarker);
-    keybd_event('V', scan, 0, kInjectedMarker);
-    keybd_event('V', scan, KEYEVENTF_KEYUP, kInjectedMarker);
-    keybd_event(VK_LCONTROL, 0x1D, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, kInjectedMarker);
-    return true;
+    ClipboardLock lock;
+    if (!lock.open(impl_->owner)) return false;
+    if (!impl_->sequence_matches()) return false;
+    if (!EmptyClipboard()) return false;
+
+    bool success = true;
+    for (auto& saved : impl_->formats) {
+        if (SetClipboardData(saved.format, saved.handle)) {
+            saved.handle = nullptr;  // Ownership transferred to Windows.
+        } else {
+            success = false;
+        }
+    }
+
+    impl_->captured = false;
+    impl_->changed = false;
+    return lock.close() && success;
+}
+
+CopySelectionStatus copy_selection_checked(std::wstring& text, ClipboardSnapshot& snapshot,
+                                           const InputTarget& target) noexcept {
+    text.clear();
+    auto* state = snapshot.impl_;
+    if (!state || !state->captured || !valid_owner(state->owner)) {
+        return CopySelectionStatus::NotSubmitted;
+    }
+    if (!safe_input_target(target) || !snapshot.current_input()) {
+        return CopySelectionStatus::NotSubmitted;
+    }
+    // NEVER send Ctrl+C to a terminal (would send SIGINT and kill running process!).
+    if (is_terminal_window(target.foreground)) {
+        return CopySelectionStatus::NotSubmitted;
+    }
+
+    const DWORD seq_before = GetClipboardSequenceNumber();
+    UINT inserted = 0;
+    if (!send_ctrl_chord('C', &inserted)) {
+        return inserted ? CopySelectionStatus::Indeterminate : CopySelectionStatus::NotSubmitted;
+    }
+
+    const ULONGLONG deadline = GetTickCount64() + kCopyTimeoutMs;
+    while (GetTickCount64() < deadline) {
+        if (!snapshot.current_input()) {
+            return CopySelectionStatus::Indeterminate;
+        }
+        const DWORD seq_now = GetClipboardSequenceNumber();
+        if (seq_now != seq_before) {
+            ClipboardLock lock;
+            if (!lock.open(state->owner)) return CopySelectionStatus::Indeterminate;
+
+            state->sequence = GetClipboardSequenceNumber();
+            state->changed = true;
+
+            if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+                return CopySelectionStatus::NoSelection;
+            }
+            HANDLE handle = GetClipboardData(CF_UNICODETEXT);
+            const SIZE_T bytes = handle ? GlobalSize(handle) : 0;
+            if (bytes < sizeof(wchar_t) || bytes > kMaxSnapshotBytes) {
+                return CopySelectionStatus::NoSelection;
+            }
+            const auto* data = static_cast<const wchar_t*>(GlobalLock(handle));
+            if (!data) return CopySelectionStatus::Indeterminate;
+
+            const SIZE_T max_chars = bytes / sizeof(wchar_t);
+            const auto* end = std::find(data, data + max_chars, L'\0');
+            try {
+                text.assign(data, end);
+            } catch (...) {
+                text.clear();
+            }
+            GlobalUnlock(handle);
+            lock.close();
+
+            return !text.empty() ? CopySelectionStatus::Copied : CopySelectionStatus::NoSelection;
+        }
+        sleep_precise_ms(4);
+    }
+
+    return CopySelectionStatus::NoSelection;
+}
+
+bool copy_current_selection(std::wstring& text, ClipboardSnapshot& snapshot,
+                            const InputTarget& target) noexcept {
+    return copy_selection_checked(text, snapshot, target) == CopySelectionStatus::Copied;
+}
+
+bool paste_text(const std::wstring& text, ClipboardSnapshot& snapshot,
+                const InputTarget& target) noexcept {
+    auto* state = snapshot.impl_;
+    if (!state || !state->captured || !safe_input_target(target) || !snapshot.current_input() ||
+        text.find(L'\0') != std::wstring::npos ||
+        text.size() >= kMaxSnapshotBytes / sizeof(wchar_t)) {
+        return false;
+    }
+
+    const SIZE_T bytes = (text.size() + 1) * sizeof(wchar_t);
+    SavedClipboardFormat data(CF_UNICODETEXT, clone_memory(text.c_str(), bytes));
+    if (!data.handle) return false;
+
+    ClipboardLock lock;
+    if (!lock.open(state->owner)) return false;
+    if (!EmptyClipboard()) return false;
+
+    if (!SetClipboardData(CF_UNICODETEXT, data.handle)) {
+        state->changed = true;
+        state->sequence = GetClipboardSequenceNumber();
+        return false;
+    }
+    data.handle = nullptr;
+    state->changed = true;
+    state->sequence = GetClipboardSequenceNumber();
+    if (!lock.close()) return false;
+
+    UINT inserted = 0;
+    const bool sent = send_ctrl_chord('V', &inserted);
+    if (inserted >= 2) {
+        state->paste_sent_at = GetTickCount64();
+        state->paste_pending = true;
+    }
+    return sent;
 }
 
 }  // namespace ruswitcher

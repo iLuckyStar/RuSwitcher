@@ -4,16 +4,23 @@
 #include "clipboard.h"
 #include "diagnostics.h"
 #include "dict.h"
+#include "freq_dict.h"
 #include "input_safety.h"
+#include "instant_switch.h"
 #include "keystroke_buffer.h"
 #include "settings.h"
 #include "text_fixes.h"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cwctype>
+#include <deque>
+#include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -21,12 +28,22 @@ namespace ruswitcher {
 namespace {
 
 constexpr ULONG_PTR kInjectedMarker = 0x52555357;
+constexpr ULONG_PTR kReplayMarker = 0x52555358;
+
 constexpr UINT kTriggerMessage = WM_APP + 1;
 constexpr UINT kBoundaryMessage = WM_APP + 3;
 constexpr UINT kSwitchMessage = WM_APP + 4;
 constexpr UINT kCaseMessage = WM_APP + 5;
 constexpr UINT kLineMessage = WM_APP + 6;
-constexpr ULONGLONG kDoubleTapWindowMs = 350;
+constexpr UINT kInstantMessage = WM_APP + 7;
+constexpr UINT kInputMessage = WM_APP + 8;
+
+constexpr ULONGLONG kDoubleTapWindowMs = 380;
+constexpr ULONGLONG kMaxTapHoldMs = 350;
+constexpr ULONGLONG kMaxHoldKeysMs = 450;
+constexpr ULONGLONG kEnterHoldFreshMs = 4000;
+constexpr std::size_t kMaxBufferedLineKeys = 256;
+constexpr std::size_t kPasteThresholdChars = 64;
 
 bool is_control(DWORD vk) noexcept {
     return vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL;
@@ -44,13 +61,6 @@ bool is_boundary(DWORD vk) noexcept {
     return is_word_boundary(vk);
 }
 
-bool shortcut_modifier_down() noexcept {
-    return (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
-           (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
-           (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
-           (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
-}
-
 bool is_shell_window(HWND window) noexcept {
     if (!window || !IsWindow(window)) return true;
     wchar_t class_name[64]{};
@@ -62,7 +72,6 @@ bool is_shell_window(HWND window) noexcept {
         lstrcmpW(class_name, L"TrayNotifyWnd") == 0 ||
         lstrcmpW(class_name, L"NotifyIconOverflowWindow") == 0 ||
         lstrcmpW(class_name, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
-        lstrcmpW(class_name, L"Windows.UI.Core.CoreWindow") == 0 ||
         lstrcmpW(class_name, L"XamlExplorerHostIslandWindow") == 0 ||
         lstrcmpW(class_name, L"#32768") == 0) {
         return true;
@@ -102,24 +111,20 @@ HWND get_previous_active_window(HWND own_window) noexcept {
     return nullptr;
 }
 
-void restore_target_focus(HWND target, HWND own_window = nullptr) noexcept {
+bool restore_target_focus(HWND target, HWND own_window = nullptr) noexcept {
     if (!target || !IsWindow(target) || is_shell_window(target)) {
         target = get_previous_active_window(own_window);
-        if (!target || !IsWindow(target)) return;
+        if (!target || !IsWindow(target)) return false;
     }
 
     HWND root = GetAncestor(target, GA_ROOT);
     if (!root) root = target;
 
     const HWND current_fore = GetForegroundWindow();
-    if (current_fore == root || current_fore == target) return;
+    if (current_fore == root || current_fore == target) return true;
 
     LockSetForegroundWindow(LSFW_UNLOCK);
     AllowSetForegroundWindow(ASFW_ANY);
-
-    // Neutral Alt key tap to grant SetForegroundWindow permission
-    keybd_event(VK_MENU, 0, 0, 0);
-    keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
 
     const DWORD current_tid = GetCurrentThreadId();
     const DWORD target_tid = GetWindowThreadProcessId(root, nullptr);
@@ -150,16 +155,15 @@ void restore_target_focus(HWND target, HWND own_window = nullptr) noexcept {
     }
 
     for (int i = 0; i < 15; ++i) {
-        HWND active = GetForegroundWindow();
-        if (active == root || active == target) break;
-        Sleep(5);
+        const HWND active = GetForegroundWindow();
+        if (active == root || active == target) return true;
+        sleep_precise_ms(4);
     }
+    return false;
 }
 
 HKL current_layout() noexcept {
-    const HWND foreground = GetForegroundWindow();
-    const DWORD thread = GetWindowThreadProcessId(foreground, nullptr);
-    return GetKeyboardLayout(thread);
+    return capture_input_target().layout;
 }
 
 HKL first_other_layout(HKL current) noexcept {
@@ -187,7 +191,7 @@ bool translate_key(const TypedKey& key, HKL layout, wchar_t& character) noexcept
     wchar_t output[8]{};
     const int length = ToUnicodeEx(key.vk, key.scan, state.data(), output,
                                    static_cast<int>(std::size(output)), 0x4, layout);
-    if (length < 1) return false;
+    if (length != 1 || (output[0] >= 0xD800 && output[0] <= 0xDFFF)) return false;
     character = output[0];
     return true;
 }
@@ -204,29 +208,127 @@ bool translate_keys(const std::vector<TypedKey>& keys, std::size_t count, HKL la
     return true;
 }
 
-bool is_letter(wchar_t character) noexcept {
-    WORD type{};
-    return GetStringTypeW(CT_CTYPE1, &character, 1, &type) && (type & C1_ALPHA) != 0;
+std::wstring lower_copy(std::wstring_view text) {
+    std::wstring out(text);
+    if (!out.empty()) {
+        CharLowerBuffW(out.data(), static_cast<DWORD>(out.size()));
+    }
+    return out;
 }
 
-void add_text_pair(std::vector<std::pair<wchar_t, wchar_t>>& pairs, DWORD vk, bool shift,
-                   HKL source, HKL target) {
-    const DWORD scan = MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, source);
-    const TypedKey key{vk, scan, shift, false};
-    wchar_t from{};
-    wchar_t to{};
-    if (!translate_key(key, source, from) || !translate_key(key, target, to) || from == to ||
-        !is_letter(from))
-        return;
-    for (const auto& pair : pairs)
-        if (pair.first == from) return;
-    pairs.emplace_back(from, to);
+INPUT key_input(WORD vk, WORD scan, DWORD flags, ULONG_PTR marker = kInjectedMarker) noexcept {
+    INPUT input{};
+    input.type = INPUT_KEYBOARD;
+    input.ki.wVk = vk;
+    input.ki.wScan = scan;
+    input.ki.dwFlags = flags;
+    input.ki.dwExtraInfo = marker;
+    return input;
 }
 
-std::wstring convert_text(const std::wstring& text, HKL source, HKL target) {
-    return convert_text_bidirectional(text, source, target);
+bool is_classic_edit_class(HWND window) noexcept {
+    if (!window || !IsWindow(window)) return false;
+    wchar_t name[64]{};
+    if (!GetClassNameW(window, name, static_cast<int>(std::size(name)))) return false;
+    return _wcsicmp(name, L"Edit") == 0 ||
+           _wcsicmp(name, L"RichEdit") == 0 ||
+           _wcsicmp(name, L"RichEdit20W") == 0 ||
+           _wcsicmp(name, L"RichEdit20A") == 0 ||
+           _wcsicmp(name, L"RICHEDIT50W") == 0 ||
+           _wcsicmp(name, L"RICHEDIT50A") == 0;
 }
 
+// Read Windows configured layout toggle hotkey ("1" = Left Alt+Shift, "2" = Left Ctrl+Shift).
+int read_windows_layout_toggle_hotkey() noexcept {
+    HKEY key{};
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Keyboard Layout\\Toggle", 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
+        return 1;
+    }
+    wchar_t buf[16]{};
+    DWORD size = sizeof(buf);
+    DWORD type{};
+    int result = 1;
+    if (RegQueryValueExW(key, L"Hotkey", nullptr, &type, reinterpret_cast<BYTE*>(buf), &size) == ERROR_SUCCESS &&
+        type == REG_SZ) {
+        if (buf[0] == L'1') result = 1;       // Alt+Shift
+        else if (buf[0] == L'2') result = 2;  // Ctrl+Shift
+        else result = 0;                      // Disabled
+    }
+    RegCloseKey(key);
+    return result;
+}
+
+// Multi-stage universal layout switcher (Win32, Win11 Notepad, UWP, Chromium, Electron, PowerShell, CMD, Windows Terminal).
+bool switch_layout(HKL layout) noexcept {
+    if (!layout) return false;
+    const auto target = capture_input_target();
+    if (!target.foreground || !target.focused || !target.thread) return false;
+
+    const auto matches_desired = [&]() noexcept -> bool {
+        const HKL now = GetKeyboardLayout(target.thread);
+        return now == layout ||
+               PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(now))) ==
+                   PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(layout)));
+    };
+
+    if (matches_desired()) return true;
+
+    // Stage 1: Non-blocking WM_INPUTLANGCHANGEREQUEST to focused control and foreground host.
+    PostMessageW(target.focused, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(layout));
+    if (target.focused != target.foreground) {
+        PostMessageW(target.foreground, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(layout));
+    }
+
+    for (int i = 0; i < 8; ++i) {
+        sleep_precise_ms(3);
+        if (matches_desired()) return true;
+    }
+
+    // Stage 2: AttachThreadInput + ActivateKeyboardLayout + INPUTLANGCHANGE_SYSCHARSET
+    // (required by ConHost / PowerShell / CMD / stubborn Win32 windows).
+    const DWORD current_tid = GetCurrentThreadId();
+    const bool attached = (current_tid != target.thread)
+                              ? (AttachThreadInput(current_tid, target.thread, TRUE) != FALSE)
+                              : false;
+
+    ActivateKeyboardLayout(layout, 0);
+    PostMessageW(target.focused, WM_INPUTLANGCHANGEREQUEST, INPUTLANGCHANGE_SYSCHARSET,
+                 reinterpret_cast<LPARAM>(layout));
+    if (target.focused != target.foreground) {
+        PostMessageW(target.foreground, WM_INPUTLANGCHANGEREQUEST, INPUTLANGCHANGE_SYSCHARSET,
+                     reinterpret_cast<LPARAM>(layout));
+    }
+
+    if (attached) {
+        AttachThreadInput(current_tid, target.thread, FALSE);
+    }
+
+    for (int i = 0; i < 8; ++i) {
+        sleep_precise_ms(3);
+        if (matches_desired()) return true;
+    }
+
+    // Stage 3: Terminal / Console hardware toggle chord fallback when OS blocked WM_INPUTLANGCHANGEREQUEST.
+    if (is_terminal_window(target.foreground)) {
+        const int toggle = read_windows_layout_toggle_hotkey();
+        if (toggle == 1 || toggle == 2) {
+            const WORD mod = (toggle == 1) ? VK_LMENU : VK_LCONTROL;
+            INPUT chord[] = {
+                key_input(mod, 0, 0),
+                key_input(VK_LSHIFT, 0, 0),
+                key_input(VK_LSHIFT, 0, KEYEVENTF_KEYUP),
+                key_input(mod, 0, KEYEVENTF_KEYUP),
+            };
+            SendInput(static_cast<UINT>(std::size(chord)), chord, sizeof(INPUT));
+            for (int i = 0; i < 10; ++i) {
+                sleep_precise_ms(3);
+                if (matches_desired()) return true;
+            }
+        }
+    }
+
+    return matches_desired();
+}
 
 bool is_trailing_punctuation(wchar_t character) noexcept {
     switch (character) {
@@ -243,142 +345,108 @@ bool is_trailing_punctuation(wchar_t character) noexcept {
     }
 }
 
-INPUT key_input(WORD vk, WORD scan, DWORD flags) noexcept {
-    INPUT input{};
-    input.type = INPUT_KEYBOARD;
-    input.ki.wVk = vk;
-    input.ki.wScan = scan;
-    input.ki.dwFlags = flags;
-    input.ki.dwExtraInfo = kInjectedMarker;
-    return input;
-}
-
-bool send_line_selection() noexcept {
-    INPUT inputs[]{
-        key_input(VK_HOME, 0, 0),
-        key_input(VK_HOME, 0, KEYEVENTF_KEYUP),
-        key_input(VK_SHIFT, 0, 0),
-        key_input(VK_END, 0, 0),
-        key_input(VK_END, 0, KEYEVENTF_KEYUP),
-        key_input(VK_SHIFT, 0, KEYEVENTF_KEYUP),
-    };
-    return SendInput(static_cast<UINT>(std::size(inputs)), inputs, sizeof(INPUT)) ==
-           std::size(inputs);
-}
-
-bool send_word_selection(bool to_left) noexcept {
-    const WORD dir = to_left ? VK_LEFT : VK_RIGHT;
-    INPUT inputs[]{key_input(VK_CONTROL, 0, 0),
-                   key_input(VK_SHIFT, 0, 0),
-                   key_input(dir, 0, 0),
-                   key_input(dir, 0, KEYEVENTF_KEYUP),
-                   key_input(VK_SHIFT, 0, KEYEVENTF_KEYUP),
-                   key_input(VK_CONTROL, 0, KEYEVENTF_KEYUP)};
-    return SendInput(static_cast<UINT>(std::size(inputs)), inputs, sizeof(INPUT)) ==
-           std::size(inputs);
-}
-
-bool has_letter(std::wstring_view text) noexcept {
-    for (wchar_t c : text) {
-        if (IsCharAlphaW(c)) return true;
-    }
-    return false;
-}
-
-bool replace_text(std::size_t characters_to_delete, const std::wstring& replacement) {
-    std::vector<INPUT> inputs;
-    inputs.reserve((characters_to_delete + replacement.size()) * 2);
-
-    for (std::size_t index = 0; index < characters_to_delete; ++index) {
-        inputs.push_back(key_input(VK_BACK, 0, 0));
-        inputs.push_back(key_input(VK_BACK, 0, KEYEVENTF_KEYUP));
-    }
-    for (std::size_t index = 0; index < replacement.size(); ++index) {
-        const wchar_t character = replacement[index];
-        if (character == L'\r' || character == L'\n') {
-            if (character == L'\r' && index + 1 < replacement.size() &&
-                replacement[index + 1] == L'\n')
-                ++index;
-            inputs.push_back(key_input(VK_RETURN, 0, 0));
-            inputs.push_back(key_input(VK_RETURN, 0, KEYEVENTF_KEYUP));
-            continue;
-        }
-        if (character == L'\t') {
-            inputs.push_back(key_input(VK_TAB, 0, 0));
-            inputs.push_back(key_input(VK_TAB, 0, KEYEVENTF_KEYUP));
-            continue;
-        }
-        inputs.push_back(key_input(0, static_cast<WORD>(character), KEYEVENTF_UNICODE));
-        inputs.push_back(
-            key_input(0, static_cast<WORD>(character), KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
-    }
-
-    if (inputs.empty()) return false;
-    const UINT sent = SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
-    return sent == inputs.size();
-}
-
-std::size_t editing_length(const std::wstring& text) noexcept {
-    std::size_t length{};
-    for (std::size_t index = 0; index < text.size(); ++index) {
-        if (text[index] == L'\r' && index + 1 < text.size() && text[index + 1] == L'\n')
-            ++index;
-        ++length;
-    }
-    return length;
-}
-
-void switch_layout(HKL layout) noexcept {
-    if (!layout) return;
-    const HWND foreground = GetForegroundWindow();
-    if (!foreground) return;
-
-    const DWORD current_tid = GetCurrentThreadId();
-    const DWORD target_tid = GetWindowThreadProcessId(foreground, nullptr);
-
-    HWND target_wnd = foreground;
-    GUITHREADINFO gui{sizeof(gui)};
-    if (target_tid && GetGUIThreadInfo(target_tid, &gui) && gui.hwndFocus) {
-        target_wnd = gui.hwndFocus;
-    }
-
-    const bool attached = (current_tid != target_tid && target_tid != 0)
-        ? (AttachThreadInput(current_tid, target_tid, TRUE) != FALSE)
-        : false;
-
-    ActivateKeyboardLayout(layout, KLF_SETFORPROCESS);
-    PostMessageW(target_wnd, WM_INPUTLANGCHANGEREQUEST, 1, reinterpret_cast<LPARAM>(layout));
-    if (target_wnd != foreground) {
-        PostMessageW(foreground, WM_INPUTLANGCHANGEREQUEST, 1, reinterpret_cast<LPARAM>(layout));
-    }
-
-    if (attached) {
-        AttachThreadInput(current_tid, target_tid, FALSE);
+bool is_single_letter_ru_word(wchar_t c) noexcept {
+    // Common Russian 1-letter words (я, в, и, к, о, с, у, а) for phrase-tail retroactive fix.
+    switch (c) {
+        case L'\u044f': case L'\u042f':  // я
+        case L'\u0432': case L'\u0412':  // в
+        case L'\u0438': case L'\u0418':  // и
+        case L'\u043a': case L'\u041a':  // к
+        case L'\u043e': case L'\u041e':  // о
+        case L'\u0441': case L'\u0421':  // с
+        case L'\u0443': case L'\u0423':  // у
+        case L'\u0430': case L'\u0410':  // а
+            return true;
+        default:
+            return false;
     }
 }
 
+bool is_single_letter_en_word(wchar_t c) noexcept {
+    return c == L'a' || c == L'A' || c == L'i' || c == L'I';
+}
 
 struct ModTracker {
     bool down{};
     bool other_pressed{};
+    ULONGLONG down_time{};
     ULONGLONG last_tap{};
+};
+
+struct HeldKey {
+    WORD vk{};
+    WORD scan{};
+    DWORD flags{};
+    bool up{};
 };
 
 }  // namespace
 
 struct Engine::Impl {
+    struct InputEvent {
+        DWORD vk{}, scan{}, flags{};
+        bool down{}, shift{}, caps{}, shortcut{}, reset{}, focus_only{}, held_boundary{};
+        UINT action{};
+        InputTarget target{};
+        std::uint64_t sequence{};
+        std::uint64_t epoch{}, timestamp{};
+    };
+
+    std::array<InputEvent, 512> events{};
+    std::atomic<std::size_t> write_index{}, read_index{};
+    bool draining_input{};
+    std::atomic<std::uint64_t> received_sequence{};
+    std::atomic<std::uint64_t> enable_epoch{};
+    std::uint64_t processed_sequence{};
+
+    std::atomic<bool> hook_enabled{true};
+    std::atomic<bool> overflow{false};
+    std::atomic<bool> hook_allow_injected_input{false};
+    std::atomic<UINT> caps_action{}, pause_action{};
+    std::atomic<bool> hook_word_end_enter_tab{false};
+    std::atomic<bool> hook_can_hold_boundary{false};
+    std::atomic<ULONGLONG> hook_last_typing_time{0};
+
+    // AURA-style keystroke hold buffer during text replacement so fast typing never interleaves!
+    std::atomic<bool> holding_keys{false};
+    std::atomic<ULONGLONG> hold_started_at{0};
+    std::mutex held_mutex;
+    std::deque<HeldKey> held_keys;
+
+    HANDLE hook_thread{}, hook_ready{};
+    DWORD hook_thread_id{};
+    std::array<bool, 256> hook_keys{};
+    std::uint64_t hook_epoch{};
+    bool hook_caps{};
+    std::size_t hook_word_len{};
+
+    bool event_shift{}, event_caps{}, event_shortcut{};
+    InputTarget event_target{};
+    InputTarget last_hook_target{};
+    ULONGLONG event_time{};
+
+    InputTarget action_target{};
+    std::uint64_t action_sequence{}, action_epoch{};
+    bool action_pending{};
+    UINT action_kind{};
+    std::uint64_t action_id{};
+    ULONGLONG action_deadline{};
+
     HWND message_window{};
     Settings* settings{};
     HHOOK keyboard_hook{};
     HHOOK mouse_hook{};
     HWINEVENTHOOK foreground_hook{};
-    HWINEVENTHOOK focus_hook{};
 
     KeystrokeBuffer buffer;
     std::vector<TypedKey> prev_word;
     int boundary_count{};
     HWND word_owner{};
+    InputTarget word_target{};
+    std::uint64_t input_generation{};
+
     HWND last_foreground{};
+    std::wstring last_foreground_proc;
     bool enabled{true};
     HKL first_layout{};
     HKL second_layout{};
@@ -387,31 +455,102 @@ struct Engine::Impl {
     ModTracker shift_tracker{};
     ModTracker alt_tracker{};
 
+    // Undo / Reconvert state + session learning
     bool undo_available{};
+    bool last_conversion_was_auto{};
+    bool last_conversion_was_instant{};
     std::wstring screen_text;
     std::wstring alternate_text;
+    std::wstring last_auto_word_orig;
     HKL screen_layout{};
     HKL alternate_layout{};
+    HWND undo_owner{};
+    std::unordered_set<std::wstring> session_exceptions;
 
+    // Short-word context tracking
+    HKL context_language{};
+    struct ShortContext {
+        std::wstring typed;
+        std::wstring converted;
+        HKL source{};
+        HKL target{};
+        HKL left{};
+        InputTarget owner{};
+        std::uint64_t boundary_generation{};
+        ShortWordMode mode{ShortWordMode::Off};
+        bool caps{};
+    } short_context;
+
+    // Pending word-end boundary state
     std::vector<TypedKey> pending_boundary_word;
     DWORD pending_boundary_vk{};
+    DWORD pending_boundary_scan{};
+    DWORD pending_boundary_flags{};
+    bool pending_boundary_held{};
     HWND pending_boundary_owner{};
+    InputTarget pending_boundary_target{};
+    std::uint64_t pending_boundary_generation{};
 
+    bool word_handled{};
+    bool suppress_auto_until_boundary{};
+
+    // Per-app layout tracking
     std::wstring last_app_process;
     DWORD last_app_tid{0};
     std::unordered_map<std::wstring, HKL> app_layouts;
+
+    // Kept for ABI/test compatibility
+    struct MutationReceipt {
+        MutationOutcome outcome{MutationOutcome::NotSubmitted};
+        std::wstring source;
+    } mutation;
 
     static Impl* instance;
 
     explicit Impl(HWND window, Settings* prefs) noexcept
         : message_window(window), settings(prefs) {}
 
+    bool mutation_unresolved() const noexcept {
+        return mutation.outcome == MutationOutcome::SubmittedPending ||
+               mutation.outcome == MutationOutcome::Indeterminate;
+    }
+
+    void hold_keys() noexcept {
+        hold_started_at.store(GetTickCount64(), std::memory_order_release);
+        holding_keys.store(true, std::memory_order_release);
+    }
+
+    void release_keys() noexcept {
+        if (!holding_keys.load(std::memory_order_acquire)) return;
+        for (;;) {
+            HeldKey hk{};
+            {
+                std::lock_guard<std::mutex> lock(held_mutex);
+                if (held_keys.empty()) {
+                    holding_keys.store(false, std::memory_order_release);
+                    return;
+                }
+                hk = held_keys.front();
+                held_keys.pop_front();
+            }
+            const DWORD flags = (hk.up ? KEYEVENTF_KEYUP : 0) |
+                                ((hk.flags & LLKHF_EXTENDED) ? KEYEVENTF_EXTENDEDKEY : 0);
+            INPUT in = key_input(hk.vk, hk.scan, flags, kReplayMarker);
+            SendInput(1, &in, sizeof(INPUT));
+            sleep_precise_ms(hk.up ? 2 : 5);
+        }
+    }
+
     void handle_foreground_switch(HWND new_window) noexcept {
+        if (useful_foreground(new_window, message_window)) {
+            last_foreground = new_window;
+            last_foreground_proc = get_window_process_name(new_window);
+        }
+
         if (!settings || !settings->per_app_layout()) return;
 
-        // Remember outgoing app's layout
         if (!last_app_process.empty() && last_app_tid != 0) {
-            HKL prev_layout = GetKeyboardLayout(last_app_tid);
+            const HKL prev_layout = GetKeyboardLayout(last_app_tid);
             if (prev_layout) {
                 app_layouts[last_app_process] = prev_layout;
             }
@@ -423,103 +562,374 @@ struct Engine::Impl {
             return;
         }
 
-        DWORD new_pid = 0;
-        DWORD new_tid = GetWindowThreadProcessId(new_window, &new_pid);
-        std::wstring new_process = get_window_process_name(new_window);
-
-        last_app_process = new_process;
-        last_app_tid = new_tid;
-
-        if (new_process.empty()) return;
-
-        // Remote desktop clients: let remote host manage layout
-        if (is_remote_desktop_process(new_process)) {
+        const auto target = capture_input_target();
+        if (!target.foreground || !target.thread || !target.layout) {
+            last_app_process.clear();
+            last_app_tid = 0;
             return;
         }
 
+        const std::wstring new_process = get_window_process_name(new_window);
+        last_app_process = new_process;
+        last_app_tid = target.thread;
+
+        if (new_process.empty() || is_remote_desktop_process(new_process)) return;
+
         auto it = app_layouts.find(new_process);
-        if (it != app_layouts.end() && it->second) {
-            HKL target = it->second;
-            HKL current = GetKeyboardLayout(new_tid);
-            if (target != current) {
-                switch_layout(target);
-            }
+        if (it != app_layouts.end() && it->second && it->second != target.layout) {
+            switch_layout(it->second);
         }
     }
 
     HKL target_layout(HKL current) const noexcept {
         if (first_layout && second_layout) {
-            if (current == first_layout) return second_layout;
-            if (current == second_layout) return first_layout;
+            const LANGID cur_lang = PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(current)));
+            const LANGID first_lang = PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(first_layout)));
+            const LANGID second_lang = PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(second_layout)));
+            if (current == first_layout || cur_lang == first_lang) return second_layout;
+            if (current == second_layout || cur_lang == second_lang) return first_layout;
         }
         return first_other_layout(current);
     }
 
-    HKL layout_for_language(LANGID lang_id) const noexcept {
-        const HKL candidates[]{first_layout, second_layout, current_layout()};
-        for (HKL hkl : candidates) {
-            if (hkl && PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(hkl))) == lang_id) {
-                return hkl;
-            }
-        }
-        const int count = GetKeyboardLayoutList(0, nullptr);
-        if (count > 0) {
-            std::vector<HKL> list(static_cast<std::size_t>(count));
-            GetKeyboardLayoutList(count, list.data());
-            for (HKL hkl : list) {
-                if (hkl && PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(hkl))) == lang_id) {
-                    return hkl;
-                }
-            }
-        }
-        return nullptr;
+    bool is_word_excepted(std::wstring_view word) const noexcept {
+        if (word.empty()) return false;
+        const std::wstring low = lower_copy(word);
+        if (session_exceptions.find(low) != session_exceptions.end()) return true;
+        if (settings && settings->is_never_convert(low)) return true;
+        return false;
     }
 
+    bool is_prefix_excepted(std::wstring_view prefix) const noexcept {
+        if (prefix.empty()) return false;
+        const std::wstring low = lower_copy(prefix);
+        for (const auto& s : session_exceptions) {
+            const auto n = (std::min)(low.size(), s.size());
+            if (n > 0 && low.compare(0, n, s, 0, n) == 0) return true;
+        }
+        if (settings && settings->is_never_convert_prefix(low)) return true;
+        return false;
+    }
 
-    void clear_word() noexcept {
-        buffer.clear_word();
-        word_owner = nullptr;
+    bool auto_allowed_for_window(HWND foreground) const noexcept {
+        if (!foreground || !IsWindow(foreground)) return false;
+        if (is_protected_foreground()) return false;
+        if (is_fullscreen_game(foreground)) return false;
+        const std::wstring proc = get_window_process_name(foreground);
+        if (proc.empty()) return true;
+        if (settings && settings->is_excluded_app(proc)) return false;
+        const bool allow_editors = settings && settings->auto_in_code_editors();
+        return !is_auto_convert_denied(proc, allow_editors);
     }
 
     void clear_all() noexcept {
+        ++input_generation;
         buffer.clear_all();
         word_owner = nullptr;
+        word_target = {};
         prev_word.clear();
         boundary_count = 0;
         undo_available = false;
+        last_conversion_was_auto = false;
+        last_conversion_was_instant = false;
         screen_text.clear();
         alternate_text.clear();
+        undo_owner = nullptr;
+        context_language = nullptr;
+        short_context = {};
         pending_boundary_word.clear();
         pending_boundary_vk = 0;
+        pending_boundary_held = false;
         pending_boundary_owner = nullptr;
+        word_handled = false;
+        hook_can_hold_boundary.store(false, std::memory_order_relaxed);
     }
 
-    void dispatch_double_tap(TriggerKey t_match, SwitchKey s_match, CaseKey c_match) noexcept {
-        if (settings) {
-            if (settings->switch_hotkey() == s_match) {
-                PostMessageW(message_window, kSwitchMessage, 0, 0);
-                return;
-            }
-            if (settings->trigger() == t_match) {
-                PostMessageW(message_window, kTriggerMessage, 0, 0);
-                return;
-            }
-            if (settings->case_hotkey() == c_match) {
-                PostMessageW(message_window, kCaseMessage, 0, 0);
-                return;
-            }
-        } else if (t_match == TriggerKey::CtrlDoubleTap) {
-            PostMessageW(message_window, kTriggerMessage, 0, 0);
+    void record_conversion(std::wstring converted, std::wstring original,
+                           HKL converted_layout, HKL original_layout,
+                           HWND owner, bool was_auto, bool was_instant) noexcept {
+        clear_all();
+        screen_text = std::move(converted);
+        alternate_text = std::move(original);
+        screen_layout = converted_layout;
+        alternate_layout = original_layout;
+        undo_owner = owner;
+        undo_available = true;
+        last_conversion_was_auto = was_auto;
+        last_conversion_was_instant = was_instant;
+        if (was_auto) {
+            std::wstring_view trimmed = alternate_text;
+            while (!trimmed.empty() && trimmed.back() == L' ') trimmed.remove_suffix(1);
+            if (!trimmed.empty()) last_auto_word_orig.assign(trimmed);
         }
     }
 
-    void on_key_down(DWORD vk, DWORD scan) {
+    // Universal text replacement working across EVERY Windows app (Win32, Win11 Notepad/TSF,
+    // Chromium, Electron, Telegram, Word, PowerShell, CMD, Windows Terminal).
+    bool replace_typed_universal(std::size_t delete_count, const std::wstring& replacement,
+                                 const InputTarget& target, HKL new_layout = nullptr) noexcept {
+        if (delete_count == 0 && replacement.empty()) return false;
+        const std::wstring proc = get_window_process_name(target.foreground);
+        const bool winui_notepad = is_winui_notepad(proc, target.focused);
+        const bool terminal = is_terminal_window(target.foreground);
+
+        hold_keys();
+        struct HoldGuard {
+            Impl* self;
+            ~HoldGuard() { self->release_keys(); }
+        } guard{this};
+
+        if (winui_notepad) {
+            // Let Win11 Notepad finish applying the user's trailing key before Backspaces.
+            sleep_precise_ms(14);
+        } else {
+            sleep_precise_ms(2);
+        }
+
+        // 1. Delete `delete_count` characters via VK_BACK.
+        if (delete_count > 0) {
+            std::vector<INPUT> backs;
+            backs.reserve(delete_count * 2);
+            for (std::size_t i = 0; i < delete_count; ++i) {
+                backs.push_back(key_input(VK_BACK, 0, 0));
+                backs.push_back(key_input(VK_BACK, 0, KEYEVENTF_KEYUP));
+            }
+            if (SendInput(static_cast<UINT>(backs.size()), backs.data(), sizeof(INPUT)) != backs.size()) {
+                return false;
+            }
+            // Win11 Notepad / TSF needs a short settle after Backspaces so it doesn't reorder new chars.
+            sleep_precise_ms(winui_notepad ? 38 : (terminal ? 10 : 6));
+        }
+
+        // 2. Insert replacement text.
+        if (!replacement.empty()) {
+            // Long text in GUI apps -> instant protected Clipboard paste!
+            if (replacement.size() > kPasteThresholdChars && !terminal && message_window) {
+                ClipboardSnapshot snap(message_window);
+                if (snap.capture()) {
+                    const bool pasted = paste_text(replacement, snap, target);
+                    snap.restore();
+                    if (pasted) {
+                        if (new_layout) switch_layout(new_layout);
+                        return true;
+                    }
+                }
+            }
+
+            if (winui_notepad) {
+                // One character per SendInput with 2ms precision pause avoids Win11 Notepad
+                // turning a solid VK_PACKET burst into spaces (proven by AURA Switcher).
+                for (std::size_t i = 0; i < replacement.size(); ++i) {
+                    const wchar_t c = replacement[i];
+                    if (c == L'\r' || c == L'\n') {
+                        if (c == L'\r' && i + 1 < replacement.size() && replacement[i + 1] == L'\n') ++i;
+                        INPUT pair[] = {key_input(VK_RETURN, 0, 0), key_input(VK_RETURN, 0, KEYEVENTF_KEYUP)};
+                        SendInput(2, pair, sizeof(INPUT));
+                        sleep_precise_ms(6);
+                    } else if (c == L'\t') {
+                        INPUT pair[] = {key_input(VK_TAB, 0, 0), key_input(VK_TAB, 0, KEYEVENTF_KEYUP)};
+                        SendInput(2, pair, sizeof(INPUT));
+                        sleep_precise_ms(4);
+                    } else {
+                        INPUT pair[] = {
+                            key_input(0, static_cast<WORD>(c), KEYEVENTF_UNICODE),
+                            key_input(0, static_cast<WORD>(c), KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)
+                        };
+                        SendInput(2, pair, sizeof(INPUT));
+                        sleep_precise_ms(c == L' ' && i + 1 < replacement.size() ? 18 : 2);
+                    }
+                }
+            } else {
+                // Chunked SendInput (up to 16 chars per batch) — fast & avoids input queue saturation.
+                std::vector<INPUT> chunk;
+                chunk.reserve(32);
+                auto flush_chunk = [&]() noexcept -> bool {
+                    if (chunk.empty()) return true;
+                    const UINT sent = SendInput(static_cast<UINT>(chunk.size()), chunk.data(), sizeof(INPUT));
+                    const bool ok = (sent == chunk.size());
+                    chunk.clear();
+                    return ok;
+                };
+
+                for (std::size_t i = 0; i < replacement.size(); ++i) {
+                    const wchar_t c = replacement[i];
+                    if (c == L'\r' || c == L'\n') {
+                        if (c == L'\r' && i + 1 < replacement.size() && replacement[i + 1] == L'\n') ++i;
+                        chunk.push_back(key_input(VK_RETURN, 0, 0));
+                        chunk.push_back(key_input(VK_RETURN, 0, KEYEVENTF_KEYUP));
+                    } else if (c == L'\t') {
+                        chunk.push_back(key_input(VK_TAB, 0, 0));
+                        chunk.push_back(key_input(VK_TAB, 0, KEYEVENTF_KEYUP));
+                    } else {
+                        chunk.push_back(key_input(0, static_cast<WORD>(c), KEYEVENTF_UNICODE));
+                        chunk.push_back(key_input(0, static_cast<WORD>(c), KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+                    }
+                    if (chunk.size() >= 32) {
+                        if (!flush_chunk()) return false;
+                        sleep_precise_ms(2);
+                    }
+                }
+                if (!flush_chunk()) return false;
+            }
+        }
+
+        // 3. Switch keyboard layout to destination.
+        if (new_layout) {
+            switch_layout(new_layout);
+        }
+        return true;
+    }
+
+    // Classic Win32 Edit/RichEdit zero-clipboard fast path for selection conversion.
+    bool try_classic_edit_selection(const InputTarget& target, bool case_only, bool& had_selection) noexcept {
+        had_selection = false;
+        if (!is_classic_edit_class(target.focused)) return false;
+        const LONG style = GetWindowLongW(target.focused, GWL_STYLE);
+        if ((style & (ES_PASSWORD | ES_READONLY)) != 0) return false;
+
+        DWORD start = 0, end = 0;
+        DWORD_PTR ignored = 0;
+        if (!SendMessageTimeoutW(target.focused, EM_GETSEL, reinterpret_cast<WPARAM>(&start),
+                                 reinterpret_cast<LPARAM>(&end), SMTO_ABORTIFHUNG | SMTO_BLOCK, 40, &ignored)) {
+            return false;
+        }
+        if (start >= end) return false;
+        had_selection = true;
+
+        DWORD_PTR len = 0;
+        if (!SendMessageTimeoutW(target.focused, WM_GETTEXTLENGTH, 0, 0,
+                                 SMTO_ABORTIFHUNG | SMTO_BLOCK, 40, &len) ||
+            len == 0 || len > 100000 || end > len) {
+            return false;
+        }
+
+        std::wstring doc(static_cast<std::size_t>(len) + 1, L'\0');
+        DWORD_PTR copied = 0;
+        if (!SendMessageTimeoutW(target.focused, WM_GETTEXT, doc.size(),
+                                 reinterpret_cast<LPARAM>(doc.data()),
+                                 SMTO_ABORTIFHUNG | SMTO_BLOCK, 60, &copied) ||
+            copied < end) {
+            return false;
+        }
+        doc.resize(static_cast<std::size_t>(copied));
+        const std::wstring selected = doc.substr(start, end - start);
+        if (selected.empty()) return false;
+
+        const HKL dest = target_layout(target.layout);
+        const std::wstring converted = case_only ? next_case(selected)
+                                                 : convert_selection_smart(selected, target.layout, dest);
+        if (converted.empty() || converted == selected) return false;
+
+        if (!SendMessageTimeoutW(target.focused, EM_REPLACESEL, TRUE,
+                                 reinterpret_cast<LPARAM>(converted.c_str()),
+                                 SMTO_ABORTIFHUNG | SMTO_BLOCK, 60, &ignored)) {
+            return false;
+        }
+        if (!case_only && dest) switch_layout(dest);
+        record_conversion(converted, selected, (!case_only && dest) ? dest : target.layout,
+                          target.layout, target.foreground, false, false);
+        return true;
+    }
+
+    // Universal selection conversion: Classic Edit fast-path -> Protected Clipboard Ctrl+C / Ctrl+V!
+    bool convert_selection(bool permit_undo, bool* had_selection_out = nullptr,
+                           const InputTarget* required_target = nullptr,
+                           bool case_only = false) noexcept {
+        if (had_selection_out) *had_selection_out = false;
+        const auto target = required_target ? *required_target : capture_input_target();
+        if (!target.foreground || !target.focused || is_protected_foreground()) return false;
+
+        // 1. Classic Win32 Edit/RichEdit fast path (0 clipboard touch)
+        bool edit_sel = false;
+        if (try_classic_edit_selection(target, case_only, edit_sel)) {
+            if (had_selection_out) *had_selection_out = true;
+            if (!permit_undo) {
+                undo_available = false;
+                alternate_text.clear();
+            }
+            return true;
+        }
+        if (edit_sel) {
+            if (had_selection_out) *had_selection_out = true;
+            return false;
+        }
+
+        // 2. Universal Protected Clipboard path (Chrome, Edge, Telegram, VS Code, Word, Notepad++, etc.)
+        if (!message_window || is_terminal_window(target.foreground)) return false;
+
+        ClipboardSnapshot snapshot(message_window, &received_sequence, received_sequence.load());
+        if (!snapshot.capture()) return false;
+
+        std::wstring selected;
+        const auto status = copy_selection_checked(selected, snapshot, target);
+        if (status != CopySelectionStatus::Copied || selected.empty()) {
+            snapshot.restore();
+            return false;
+        }
+        if (had_selection_out) *had_selection_out = true;
+
+        const HKL dest = target_layout(target.layout);
+        const std::wstring converted = case_only ? next_case(selected)
+                                                 : convert_selection_smart(selected, target.layout, dest);
+        if (converted.empty() || converted == selected) {
+            snapshot.restore();
+            return false;
+        }
+
+        hold_keys();
+        const bool pasted = paste_text(converted, snapshot, target);
+        snapshot.restore();
+        if (pasted && !case_only && dest) {
+            switch_layout(dest);
+        }
+        release_keys();
+
+        if (pasted) {
+            record_conversion(converted, selected, (!case_only && dest) ? dest : target.layout,
+                              target.layout, target.foreground, false, false);
+            if (!permit_undo) {
+                undo_available = false;
+                alternate_text.clear();
+            }
+            return true;
+        }
+        return false;
+    }
+
+    void dispatch_double_tap(TriggerKey t_match, SwitchKey s_match, CaseKey c_match) noexcept {
+        const UINT kind = settings ? (settings->switch_hotkey() == s_match ? kSwitchMessage
+                                      : settings->trigger() == t_match     ? kTriggerMessage
+                                      : settings->case_hotkey() == c_match ? kCaseMessage
+                                                                           : 0)
+                                   : (t_match == TriggerKey::CtrlDoubleTap ? kTriggerMessage : 0);
+        if (!kind) return;
+        action_target = event_target;
+        action_sequence = processed_sequence;
+        action_epoch = enable_epoch.load();
+        action_pending = true;
+        action_kind = kind;
+        action_deadline = GetTickCount64() + 1000;
+        PostMessageW(message_window, kind, static_cast<WPARAM>(++action_id), 0);
+    }
+
+    void reinject_boundary_key(DWORD vk, DWORD scan, DWORD flags) noexcept {
+        const DWORD ext = (flags & LLKHF_EXTENDED) ? KEYEVENTF_EXTENDEDKEY : 0;
+        const WORD sc = scan ? static_cast<WORD>(scan) : static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+        INPUT pair[] = {
+            key_input(static_cast<WORD>(vk), sc, ext, kInjectedMarker),
+            key_input(static_cast<WORD>(vk), sc, ext | KEYEVENTF_KEYUP, kInjectedMarker),
+        };
+        SendInput(2, pair, sizeof(INPUT));
+    }
+
+    void on_key_down(DWORD vk, DWORD scan, DWORD flags, bool held_boundary) {
         if (!enabled) return;
 
         if (is_control(vk)) {
             if (!ctrl_tracker.down) {
                 ctrl_tracker.down = true;
                 ctrl_tracker.other_pressed = false;
+                ctrl_tracker.down_time = event_time;
             }
             return;
         }
@@ -527,6 +937,7 @@ struct Engine::Impl {
             if (!shift_tracker.down) {
                 shift_tracker.down = true;
                 shift_tracker.other_pressed = false;
+                shift_tracker.down_time = event_time;
             }
             return;
         }
@@ -534,9 +945,12 @@ struct Engine::Impl {
             if (!alt_tracker.down) {
                 alt_tracker.down = true;
                 alt_tracker.other_pressed = false;
+                alt_tracker.down_time = event_time;
             }
             return;
         }
+
+        ++input_generation;
 
         if (ctrl_tracker.down) ctrl_tracker.other_pressed = true;
         if (shift_tracker.down) shift_tracker.other_pressed = true;
@@ -546,66 +960,139 @@ struct Engine::Impl {
         alt_tracker.last_tap = 0;
 
         if (vk == VK_BACK) {
+            context_language = nullptr;
+            short_context = {};
             undo_available = false;
-            if (shortcut_modifier_down()) {
+            if (event_shortcut || word_handled) {
                 clear_all();
             } else {
                 buffer.backspace();
                 if (buffer.is_line_empty()) word_owner = nullptr;
+                hook_can_hold_boundary.store(!buffer.is_empty(), std::memory_order_relaxed);
             }
             return;
         }
 
         if (is_boundary(vk)) {
-            const bool allow_boundary = (vk == VK_SPACE) ||
+            if (event_shortcut) {
+                if (held_boundary) reinject_boundary_key(vk, scan, flags);
+                clear_all();
+                return;
+            }
+
+            const bool was_handled = word_handled || suppress_auto_until_boundary;
+            if ((buffer.is_empty() && !was_handled) || suppress_auto_until_boundary) {
+                short_context = {};
+                context_language = nullptr;
+            }
+            word_handled = false;
+            suppress_auto_until_boundary = false;
+
+            const bool allow_boundary =
+                (vk == VK_SPACE) ||
                 ((vk == VK_RETURN || vk == VK_TAB) && (!settings || settings->word_end_enter_tab()));
-            if (allow_boundary) {
-                const HWND foreground = GetForegroundWindow();
-                if (!buffer.is_empty() && word_owner && word_owner == foreground) {
-                    prev_word = buffer.current_word();
-                    boundary_count = 1;
-                    pending_boundary_word = buffer.current_word();
-                    pending_boundary_vk = vk;
-                    pending_boundary_owner = word_owner;
-                    PostMessageW(message_window, kBoundaryMessage, 0, 0);
-                } else if (!prev_word.empty()) {
-                    ++boundary_count;
-                }
+
+            if (allow_boundary && !was_handled && !buffer.is_empty() && word_owner &&
+                word_owner == event_target.foreground) {
+                prev_word = buffer.current_word();
+                boundary_count = (vk == VK_SPACE) ? 1 : 0;
+                pending_boundary_word = buffer.current_word();
+                pending_boundary_vk = vk;
+                pending_boundary_scan = scan;
+                pending_boundary_flags = flags;
+                pending_boundary_held = held_boundary;
+                pending_boundary_owner = word_owner;
+                pending_boundary_target = word_target;
+                pending_boundary_generation = input_generation;
+                PostMessageW(message_window, kBoundaryMessage, 0, 0);
             } else {
-                prev_word.clear();
-                boundary_count = 0;
+                if (held_boundary) reinject_boundary_key(vk, scan, flags);
+                if (vk == VK_SPACE && !prev_word.empty()) {
+                    ++boundary_count;
+                } else if (vk != VK_SPACE) {
+                    prev_word.clear();
+                    boundary_count = 0;
+                }
             }
 
             if (vk == VK_SPACE) {
-                const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-                const bool caps = (GetKeyState(VK_CAPITAL) & 0x0001) != 0;
-                buffer.append_space(TypedKey{VK_SPACE, scan, shift, caps});
+                if (buffer.is_line_empty()) {
+                    word_target = event_target;
+                    word_owner = word_target.foreground;
+                }
+                buffer.append_space(TypedKey{VK_SPACE, scan, event_shift, event_caps});
+                if (buffer.current_line().size() > kMaxBufferedLineKeys) {
+                    clear_all();
+                }
             } else {
-                clear_all();
+                // Enter / Tab / Escape end the current line (keep pending_boundary_word intact!).
+                buffer.clear_all();
+                word_owner = nullptr;
+                prev_word.clear();
+                boundary_count = 0;
             }
+            hook_can_hold_boundary.store(false, std::memory_order_relaxed);
             undo_available = false;
             return;
         }
 
         if (is_typing_key(vk)) {
-            if (shortcut_modifier_down()) {
+            if (event_shortcut) {
                 clear_all();
                 return;
             }
-            const HWND foreground = GetForegroundWindow();
-            if (useful_foreground(foreground, message_window)) last_foreground = foreground;
-            if (word_owner && foreground != word_owner) clear_all();
+            const HWND foreground = event_target.foreground;
+            if (useful_foreground(foreground, message_window)) {
+                last_foreground = foreground;
+            }
+
+            if (word_owner && (event_target.foreground != word_target.foreground ||
+                               event_target.focused != word_target.focused ||
+                               event_target.layout != word_target.layout)) {
+                const HKL preserved_ctx =
+                    (buffer.is_empty() && short_context.typed.empty() &&
+                     event_target.foreground == word_target.foreground &&
+                     event_target.focused == word_target.focused)
+                        ? context_language
+                        : nullptr;
+                clear_all();
+                context_language = preserved_ctx;
+            }
+
             if (buffer.is_line_empty()) {
                 word_owner = foreground;
+                word_target = event_target;
                 prev_word.clear();
                 boundary_count = 0;
             }
 
-            const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-            const bool caps = (GetKeyState(VK_CAPITAL) & 0x0001) != 0;
-            buffer.append(TypedKey{vk, scan, shift, caps});
+            const TypedKey key{vk, scan, event_shift, event_caps};
+            wchar_t character{};
+            if (!translate_key(key, word_target.layout, character)) {
+                clear_all();
+                return;
+            }
+
+            buffer.append(key);
+            if (buffer.current_line().size() > kMaxBufferedLineKeys) {
+                clear_all();
+                return;
+            }
             undo_available = false;
-        } else if (invalidates_buffer(vk)) {
+
+            const bool can_hold_enter =
+                settings && settings->auto_convert() && settings->word_end_enter_tab() &&
+                buffer.current_word().size() >= 2 && !word_handled && !suppress_auto_until_boundary &&
+                auto_allowed_for_window(foreground);
+            hook_can_hold_boundary.store(can_hold_enter, std::memory_order_relaxed);
+
+            // Schedule PR #52 Instant Conversion check on letters 3..6!
+            if (settings && settings->auto_convert() && settings->instant_convert() &&
+                !word_handled && !suppress_auto_until_boundary &&
+                buffer.current_word().size() >= 3 && buffer.current_word().size() <= 6) {
+                PostMessageW(message_window, kInstantMessage, static_cast<WPARAM>(input_generation), 0);
+            }
+        } else {
             clear_all();
         }
     }
@@ -613,140 +1100,308 @@ struct Engine::Impl {
     void on_key_up(DWORD vk) noexcept {
         if (!enabled) return;
 
+        auto check_mod = [&](ModTracker& tr, TriggerKey tk, SwitchKey sk, CaseKey ck) noexcept {
+            const bool held_too_long = tr.down_time && (event_time > tr.down_time) &&
+                                       (event_time - tr.down_time > kMaxTapHoldMs);
+            const bool tap = tr.down && !tr.other_pressed && !held_too_long;
+            tr.down = false;
+            tr.other_pressed = false;
+            tr.down_time = 0;
+            if (!tap) {
+                tr.last_tap = 0;
+                return;
+            }
+            const ULONGLONG now = event_time;
+            if (tr.last_tap && now >= tr.last_tap && now - tr.last_tap <= kDoubleTapWindowMs) {
+                tr.last_tap = 0;
+                dispatch_double_tap(tk, sk, ck);
+            } else {
+                tr.last_tap = now;
+            }
+        };
+
         if (is_control(vk)) {
-            const bool tap = ctrl_tracker.down && !ctrl_tracker.other_pressed;
-            ctrl_tracker.down = false;
-            ctrl_tracker.other_pressed = false;
-            if (!tap) return;
-            const ULONGLONG now = GetTickCount64();
-            if (ctrl_tracker.last_tap && now - ctrl_tracker.last_tap <= kDoubleTapWindowMs) {
-                ctrl_tracker.last_tap = 0;
-                dispatch_double_tap(TriggerKey::CtrlDoubleTap, SwitchKey::CtrlDoubleTap, CaseKey::CtrlDoubleTap);
-            } else {
-                ctrl_tracker.last_tap = now;
-            }
-            return;
+            check_mod(ctrl_tracker, TriggerKey::CtrlDoubleTap, SwitchKey::CtrlDoubleTap, CaseKey::CtrlDoubleTap);
+        } else if (is_shift(vk)) {
+            check_mod(shift_tracker, TriggerKey::ShiftDoubleTap, SwitchKey::ShiftDoubleTap, CaseKey::ShiftDoubleTap);
+        } else if (is_alt(vk)) {
+            check_mod(alt_tracker, TriggerKey::AltDoubleTap, SwitchKey::AltDoubleTap, CaseKey::AltDoubleTap);
+        }
+    }
+
+    void publish_input(InputEvent event, std::uint64_t epoch) noexcept {
+        event.epoch = epoch;
+        event.timestamp = GetTickCount64();
+        event.sequence = received_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+        const auto write = write_index.load(std::memory_order_relaxed);
+        if (write - read_index.load(std::memory_order_acquire) >= events.size()) {
+            overflow.store(true, std::memory_order_release);
+        } else {
+            events[write % events.size()] = event;
+            write_index.store(write + 1, std::memory_order_release);
+        }
+        PostMessageW(message_window, kInputMessage, 0, 0);
+    }
+
+    void publish_input(InputEvent event) noexcept {
+        publish_input(event, enable_epoch.load(std::memory_order_relaxed));
+    }
+
+    void drain_input() noexcept {
+        if (draining_input) return;
+        draining_input = true;
+        struct DrainGuard {
+            bool& active;
+            ~DrainGuard() { active = false; }
+        } guard{draining_input};
+
+        if (overflow.exchange(false, std::memory_order_acq_rel)) {
+            read_index.store(write_index.load(std::memory_order_acquire), std::memory_order_release);
+            processed_sequence = received_sequence.load(std::memory_order_relaxed);
+            clear_all();
         }
 
-        if (is_shift(vk)) {
-            const bool tap = shift_tracker.down && !shift_tracker.other_pressed;
-            shift_tracker.down = false;
-            shift_tracker.other_pressed = false;
-            if (!tap) return;
-            const ULONGLONG now = GetTickCount64();
-            if (shift_tracker.last_tap && now - shift_tracker.last_tap <= kDoubleTapWindowMs) {
-                shift_tracker.last_tap = 0;
-                dispatch_double_tap(TriggerKey::ShiftDoubleTap, SwitchKey::ShiftDoubleTap, CaseKey::ShiftDoubleTap);
-            } else {
-                shift_tracker.last_tap = now;
-            }
-            return;
-        }
+        auto read = read_index.load(std::memory_order_relaxed);
+        while (read != write_index.load(std::memory_order_acquire)) {
+            const auto event = events[read % events.size()];
+            read_index.store(++read, std::memory_order_release);
+            processed_sequence = event.sequence;
 
-        if (is_alt(vk)) {
-            const bool tap = alt_tracker.down && !alt_tracker.other_pressed;
-            alt_tracker.down = false;
-            alt_tracker.other_pressed = false;
-            if (!tap) return;
-            const ULONGLONG now = GetTickCount64();
-            if (alt_tracker.last_tap && now - alt_tracker.last_tap <= kDoubleTapWindowMs) {
-                alt_tracker.last_tap = 0;
-                dispatch_double_tap(TriggerKey::AltDoubleTap, SwitchKey::AltDoubleTap, CaseKey::AltDoubleTap);
-            } else {
-                alt_tracker.last_tap = now;
+            if (event.epoch != enable_epoch.load(std::memory_order_relaxed)) {
+                if (event.held_boundary) reinject_boundary_key(event.vk, event.scan, event.flags);
+                clear_all();
+                continue;
             }
-            return;
+            if (event.reset) {
+                if (event.focus_only && event.target.foreground == last_foreground) continue;
+                if (event.target.foreground != last_foreground) {
+                    handle_foreground_switch(event.target.foreground);
+                }
+                clear_all();
+                suppress_auto_until_boundary = false;
+                action_pending = false;
+                ctrl_tracker.last_tap = shift_tracker.last_tap = alt_tracker.last_tap = 0;
+                continue;
+            }
+
+            event_shift = event.shift;
+            event_caps = event.caps;
+            event_shortcut = event.shortcut;
+            event_target = event.target;
+            event_time = event.timestamp;
+
+            request_input_protection(event.target);
+
+            if (event.action) {
+                action_target = event.target;
+                action_sequence = event.sequence;
+                action_epoch = event.epoch;
+                action_pending = true;
+                action_kind = event.action;
+                action_deadline = GetTickCount64() + 1000;
+                PostMessageW(message_window, event.action, static_cast<WPARAM>(++action_id), 0);
+            } else if (event.down) {
+                on_key_down(event.vk, event.scan, event.flags, event.held_boundary);
+            } else {
+                on_key_up(event.vk);
+            }
+        }
+    }
+
+    void refresh_hotkeys() noexcept {
+        hook_allow_injected_input.store(settings && settings->allow_injected_input(), std::memory_order_relaxed);
+        hook_word_end_enter_tab.store(settings && settings->auto_convert() && settings->word_end_enter_tab(),
+                                      std::memory_order_relaxed);
+        caps_action.store(settings && settings->switch_hotkey() == SwitchKey::CapsLock ? kSwitchMessage
+                          : settings && settings->trigger() == TriggerKey::CapsLock    ? kTriggerMessage
+                                                                                       : 0,
+                          std::memory_order_relaxed);
+        pause_action.store(settings && settings->switch_hotkey() == SwitchKey::PauseBreak ? kSwitchMessage
+                           : settings && settings->trigger() == TriggerKey::PauseBreak    ? kTriggerMessage
+                           : settings && settings->case_hotkey() == CaseKey::PauseBreak   ? kCaseMessage
+                                                                                          : 0,
+                           std::memory_order_relaxed);
+    }
+
+    bool consume_action(UINT message, std::uint64_t id) noexcept {
+        if (!action_pending || message != action_kind || id != action_id) return false;
+        action_pending = false;
+        if (GetTickCount64() >= action_deadline) return false;
+        return enabled && action_epoch == enable_epoch.load(std::memory_order_relaxed);
+    }
+
+    void poll_deferred() noexcept {
+        if (draining_input) return;
+        const auto target = capture_input_target();
+        if (target.foreground && target.focused) {
+            request_input_protection(target);
+        }
+        if (action_pending && GetTickCount64() >= action_deadline) {
+            action_pending = false;
         }
     }
 
     static LRESULT CALLBACK keyboard_proc(int code, WPARAM message, LPARAM data) noexcept {
         if (code == HC_ACTION && instance) {
             const auto* key = reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
-            if (key->dwExtraInfo != kInjectedMarker) {
-                // 1. CapsLock Interception (macOS parity & Punto-style)
-                if (key->vkCode == VK_CAPITAL && instance->settings) {
-                    const bool is_switch_caps = (instance->settings->switch_hotkey() == SwitchKey::CapsLock);
-                    const bool is_trig_caps = (instance->settings->trigger() == TriggerKey::CapsLock);
-                    if (is_switch_caps || is_trig_caps) {
-                        const bool shift_held = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-                        if (!shift_held) {
-                            if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) {
-                                if (is_switch_caps) {
-                                    PostMessageW(instance->message_window, kSwitchMessage, 0, 0);
-                                } else {
-                                    PostMessageW(instance->message_window, kTriggerMessage, 0, 0);
-                                }
-                            }
-                            return 1; // Suppress CapsLock state change
-                        }
-                    }
-                }
+            const auto epoch = instance->enable_epoch.load(std::memory_order_relaxed);
 
-                // 2. Pause / Break Interception
-                if (key->vkCode == VK_PAUSE && instance->settings) {
-                    if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) {
-                        const bool shift_held = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-                        if (shift_held) {
-                            PostMessageW(instance->message_window, kLineMessage, 0, 0);
-                            return 1;
-                        }
-                        if (instance->settings->switch_hotkey() == SwitchKey::PauseBreak) {
-                            PostMessageW(instance->message_window, kSwitchMessage, 0, 0);
-                            return 1;
-                        }
-                        if (instance->settings->trigger() == TriggerKey::PauseBreak) {
-                            PostMessageW(instance->message_window, kTriggerMessage, 0, 0);
-                            return 1;
-                        }
-                        if (instance->settings->case_hotkey() == CaseKey::PauseBreak) {
-                            PostMessageW(instance->message_window, kCaseMessage, 0, 0);
-                            return 1;
-                        }
-                    }
-                }
-
-                if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN)
-                    instance->on_key_down(key->vkCode, key->scanCode);
-                else if (message == WM_KEYUP || message == WM_SYSKEYUP)
-                    instance->on_key_up(key->vkCode);
+            // Our own injected events pass right through untouched.
+            if (key->dwExtraInfo == kInjectedMarker) {
+                return CallNextHookEx(instance->keyboard_hook, code, message, data);
             }
+
+            const bool is_replay = (key->dwExtraInfo == kReplayMarker);
+            const bool down = (message == WM_KEYDOWN || message == WM_SYSKEYDOWN);
+
+            // If we are in the middle of replacing text, queue incoming physical keys cleanly!
+            if (!is_replay && instance->holding_keys.load(std::memory_order_acquire)) {
+                const ULONGLONG now = GetTickCount64();
+                const ULONGLONG started = instance->hold_started_at.load(std::memory_order_relaxed);
+                if (now - started > kMaxHoldKeysMs) {
+                    // Safety fuse: never freeze the keyboard!
+                    instance->holding_keys.store(false, std::memory_order_release);
+                } else if (!is_control(key->vkCode) && !is_shift(key->vkCode) && !is_alt(key->vkCode) &&
+                           key->vkCode != VK_LWIN && key->vkCode != VK_RWIN) {
+                    std::lock_guard<std::mutex> lock(instance->held_mutex);
+                    if (instance->held_keys.size() < 64) {
+                        instance->held_keys.push_back(HeldKey{
+                            static_cast<WORD>(key->vkCode),
+                            static_cast<WORD>(key->scanCode),
+                            key->flags,
+                            !down
+                        });
+                        return 1;
+                    }
+                }
+            }
+
+            // Reject untrusted lower-IL injected input (and optionally external injected input).
+            if (!is_replay) {
+                if ((key->flags & LLKHF_LOWER_IL_INJECTED) != 0 ||
+                    ((key->flags & LLKHF_INJECTED) != 0 &&
+                     !instance->hook_allow_injected_input.load(std::memory_order_relaxed)
+#ifdef RUSWITCHER_DESKTOP_TEST
+                     && key->dwExtraInfo != 0x54535452
+#endif
+                     )) {
+                    InputEvent event;
+                    event.reset = true;
+                    event.target = capture_input_target();
+                    instance->publish_input(event, epoch);
+                    return CallNextHookEx(instance->keyboard_hook, code, message, data);
+                }
+            }
+
+            if (instance->hook_epoch != epoch) {
+                instance->hook_keys = {};
+                instance->hook_epoch = epoch;
+            }
+
+            const bool repeated = key->vkCode < 256 && instance->hook_keys[key->vkCode];
+            if (key->vkCode < 256) instance->hook_keys[key->vkCode] = down;
+            if (is_control(key->vkCode)) instance->hook_keys[VK_CONTROL] = false;
+            if (is_shift(key->vkCode)) instance->hook_keys[VK_SHIFT] = false;
+            if (is_alt(key->vkCode)) instance->hook_keys[VK_MENU] = false;
+
+            if (!instance->hook_enabled.load(std::memory_order_relaxed)) {
+                if (key->vkCode == VK_CAPITAL && down && !repeated) instance->hook_caps = !instance->hook_caps;
+                return CallNextHookEx(instance->keyboard_hook, code, message, data);
+            }
+
+            const auto& keys = instance->hook_keys;
+            const bool shift = keys[VK_SHIFT] || keys[VK_LSHIFT] || keys[VK_RSHIFT];
+            const bool shortcut = keys[VK_CONTROL] || keys[VK_LCONTROL] || keys[VK_RCONTROL] ||
+                                  keys[VK_MENU] || keys[VK_LMENU] || keys[VK_RMENU] ||
+                                  keys[VK_LWIN] || keys[VK_RWIN];
+
+            // CapsLock / PauseBreak hotkey interception (Shift+CapsLock passes through to toggle real CapsLock!).
+            const UINT action = (!shift && !shortcut && key->vkCode == VK_CAPITAL)
+                                    ? instance->caps_action.load(std::memory_order_relaxed)
+                                    : (!shift && !shortcut && key->vkCode == VK_PAUSE)
+                                          ? instance->pause_action.load(std::memory_order_relaxed)
+                                          : 0;
+
+            if (key->vkCode == VK_CAPITAL && down && !repeated && !action) {
+                instance->hook_caps = !instance->hook_caps;
+            }
+
+            InputEvent event;
+            event.vk = key->vkCode;
+            event.scan = key->scanCode;
+            event.flags = key->flags;
+            event.down = down;
+            event.shift = shift;
+            event.caps = instance->hook_caps;
+            event.shortcut = shortcut;
+            event.target = capture_input_target();
+            instance->last_hook_target = event.target;
+
+            if (action) {
+                if (down && !repeated) {
+                    event.action = action;
+                    instance->publish_input(event, epoch);
+                }
+                return 1;
+            }
+
+            if (down && is_typing_key(key->vkCode) && !shortcut) {
+                instance->hook_last_typing_time.store(GetTickCount64(), std::memory_order_relaxed);
+            }
+
+            // Hold-and-replay Enter / Tab ONLY when a fresh word was just typed and auto-convert is active,
+            // so chat apps/forms don't submit an unfixed word before conversion runs!
+            if (down && !repeated && !shift && !shortcut &&
+                (key->vkCode == VK_RETURN || key->vkCode == VK_TAB) &&
+                instance->hook_word_end_enter_tab.load(std::memory_order_relaxed) &&
+                instance->hook_can_hold_boundary.load(std::memory_order_relaxed)) {
+                const ULONGLONG last_t = instance->hook_last_typing_time.load(std::memory_order_relaxed);
+                if (last_t && (GetTickCount64() - last_t <= kEnterHoldFreshMs)) {
+                    instance->hook_can_hold_boundary.store(false, std::memory_order_relaxed);
+                    event.held_boundary = true;
+                    instance->publish_input(event, epoch);
+                    return 1;
+                }
+            }
+
+            instance->publish_input(event, epoch);
         }
         return CallNextHookEx(instance ? instance->keyboard_hook : nullptr, code, message, data);
     }
 
     static LRESULT CALLBACK mouse_proc(int code, WPARAM message, LPARAM data) noexcept {
         if (code == HC_ACTION && instance &&
-            (message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN ||
-             message == WM_MBUTTONDOWN)) {
-            const HWND fg = GetForegroundWindow();
-            if (useful_foreground(fg, instance->message_window))
-                instance->last_foreground = fg;
-            instance->clear_all();
+            (message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN)) {
+            instance->hook_can_hold_boundary.store(false, std::memory_order_relaxed);
+            InputEvent event;
+            event.reset = true;
+            event.target = capture_input_target();
+            instance->publish_input(event);
         }
         return CallNextHookEx(instance ? instance->mouse_hook : nullptr, code, message, data);
     }
 
-    static void CALLBACK window_event_proc(HWINEVENTHOOK, DWORD event, HWND window, LONG,
-                                           LONG, DWORD, DWORD) noexcept {
+    static void CALLBACK window_event_proc(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) noexcept {
         if (!instance) return;
-        if (event == EVENT_SYSTEM_FOREGROUND) {
-            if (useful_foreground(window, instance->message_window))
-                instance->last_foreground = window;
-            instance->handle_foreground_switch(window);
-            instance->clear_all();
-            return;
-        }
-
-        if (event == EVENT_OBJECT_FOCUS && window) {
-            const HWND root = GetAncestor(window, GA_ROOT);
-            if (root && root == GetForegroundWindow()) instance->clear_all();
-        }
+        const auto current = capture_input_target();
+        if (current.foreground == instance->last_hook_target.foreground) return;
+        instance->last_hook_target = current;
+        instance->hook_can_hold_boundary.store(false, std::memory_order_relaxed);
+        invalidate_input_protection();
+        InputEvent input;
+        input.reset = true;
+        input.focus_only = true;
+        input.target = current;
+        instance->publish_input(input);
     }
 
-    bool install() noexcept {
+    bool install_hooks() noexcept {
         instance = this;
         const HWND foreground = GetForegroundWindow();
-        if (useful_foreground(foreground, message_window)) last_foreground = foreground;
+        if (useful_foreground(foreground, message_window)) {
+            last_foreground = foreground;
+            last_foreground_proc = get_window_process_name(foreground);
+        }
         const HINSTANCE module = GetModuleHandleW(nullptr);
         keyboard_hook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_proc, module, 0);
         if (!keyboard_hook) return false;
@@ -759,183 +1414,271 @@ struct Engine::Impl {
         foreground_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
                                           nullptr, window_event_proc, 0, 0,
                                           WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-        focus_hook = SetWinEventHook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS, nullptr,
-                                     window_event_proc, 0, 0,
-                                     WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-        if (!foreground_hook || !focus_hook) {
-            if (focus_hook) UnhookWinEvent(focus_hook);
-            if (foreground_hook) UnhookWinEvent(foreground_hook);
-            UnhookWindowsHookEx(mouse_hook);
-            UnhookWindowsHookEx(keyboard_hook);
-            focus_hook = nullptr;
-            foreground_hook = nullptr;
-            mouse_hook = nullptr;
-            keyboard_hook = nullptr;
-            return false;
-        }
         return true;
     }
 
-    bool convert_selection(bool permit_undo, bool* had_selection = nullptr) noexcept {
-        const HKL source = current_layout();
-        const HKL target = target_layout(source);
-        if (!source || !target) return false;
-
-        ClipboardSnapshot clipboard;
-        if (!clipboard.capture()) {
-            log_event(L"selection failed: snapshot");
-            return false;
-        }
-        std::wstring selected;
-        if (!copy_current_selection(selected) || selected.empty()) {
-            clipboard.restore();
-            return false;
-        }
-        if (had_selection) *had_selection = true;
-        std::wstring converted = convert_text_bidirectional(selected, source, target);
-        if (converted == selected) {
-            clipboard.restore();
-            return false;
-        }
-        if (!paste_text(converted)) {
-            clipboard.restore();
-            return false;
-        }
-        Sleep(30);
-        clipboard.restore();
-
-        HKL final_target = target;
-        wchar_t last_letter = 0;
-        for (wchar_t c : converted) {
-            if (is_cyrillic_char(c) || is_latin_char(c)) {
-                last_letter = c;
+    static DWORD WINAPI hook_main(void* context) noexcept {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        auto* self = static_cast<Impl*>(context);
+        MSG message{};
+        PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE);
+        for (int vk = 0; vk < 256; ++vk) self->hook_keys[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
+        self->hook_keys[VK_CONTROL] = self->hook_keys[VK_SHIFT] = self->hook_keys[VK_MENU] = false;
+        self->hook_caps = (GetKeyState(VK_CAPITAL) & 1) != 0;
+        const bool installed = self->install_hooks();
+        SetEvent(self->hook_ready);
+        if (installed) {
+            while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
             }
         }
-        if (last_letter != 0) {
-            if (is_cyrillic_char(last_letter)) {
-                HKL ru = layout_for_language(LANG_RUSSIAN);
-                if (ru) final_target = ru;
-            } else if (is_latin_char(last_letter)) {
-                HKL en = layout_for_language(LANG_ENGLISH);
-                if (en) final_target = en;
-            }
-        }
-        switch_layout(final_target);
-
-        if (permit_undo) {
-            screen_text = std::move(converted);
-            alternate_text = std::move(selected);
-            screen_layout = final_target;
-            alternate_layout = (final_target == target) ? source : target;
-            undo_available = true;
-        }
-        return true;
+        if (self->keyboard_hook) UnhookWindowsHookEx(self->keyboard_hook);
+        if (self->mouse_hook) UnhookWindowsHookEx(self->mouse_hook);
+        if (self->foreground_hook) UnhookWinEvent(self->foreground_hook);
+        return 0;
     }
 
+    bool install() noexcept {
+        start_input_protection();
+        request_input_protection(capture_input_target());
+        refresh_hotkeys();
+        hook_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!hook_ready) return false;
+        hook_thread = CreateThread(nullptr, 0, hook_main, this, 0, &hook_thread_id);
+        if (!hook_thread) return false;
+        WaitForSingleObject(hook_ready, INFINITE);
+        return keyboard_hook != nullptr && mouse_hook != nullptr;
+    }
+
+    // Word-End Pipeline: Two-Caps, Numbers, Short-Word Context, and Upstream 3.5.1 Auto-Convert!
     void on_boundary_triggered() noexcept {
-        if (!enabled) return;
         if (pending_boundary_word.empty()) return;
 
-        const HWND foreground = GetForegroundWindow();
-        if (!foreground || foreground != pending_boundary_owner || is_protected_foreground()) {
-            pending_boundary_word.clear();
-            pending_boundary_owner = nullptr;
-            return;
-        }
-
-        const std::wstring proc_name = get_window_process_name(foreground);
-        if (is_auto_convert_denied(proc_name)) {
-            pending_boundary_word.clear();
-            pending_boundary_owner = nullptr;
-            return;
-        }
-
         const std::vector<TypedKey> keys = std::move(pending_boundary_word);
+        const auto input_target = pending_boundary_target;
         const DWORD b_vk = pending_boundary_vk;
+        const DWORD b_scan = pending_boundary_scan;
+        const DWORD b_flags = pending_boundary_flags;
+        const bool held = pending_boundary_held;
+        const HWND owner = pending_boundary_owner;
+        const auto scheduled_gen = pending_boundary_generation;
+
         pending_boundary_word.clear();
         pending_boundary_vk = 0;
+        pending_boundary_held = false;
         pending_boundary_owner = nullptr;
 
-        if ((b_vk == VK_RETURN || b_vk == VK_TAB) && (!settings || !settings->word_end_enter_tab())) {
-            return;
-        }
+        struct HeldReinjectGuard {
+            Impl* self;
+            bool should_reinject;
+            DWORD vk, scan, flags;
+            ~HeldReinjectGuard() {
+                if (should_reinject) self->reinject_boundary_key(vk, scan, flags);
+            }
+        } reinject{this, held, b_vk, b_scan, b_flags};
 
-        const HKL source = current_layout();
+        if (!enabled) return;
+        const HWND foreground = GetForegroundWindow();
+        if (!foreground || foreground != owner || scheduled_gen != input_generation) return;
+        if (!auto_allowed_for_window(foreground)) return;
+
+        const HKL source = input_target.layout ? input_target.layout : current_layout();
         const HKL target = target_layout(source);
         if (!source || !target) return;
 
         std::wstring typed;
         if (!translate_keys(keys, keys.size(), source, typed) || typed.empty()) return;
 
-        std::wstring boundary_str;
-        if (b_vk == VK_RETURN) boundary_str = L"\r\n";
-        else if (b_vk == VK_TAB) boundary_str = L"\t";
-        else boundary_str = L" ";
+        // If key was already delivered (Space), it sits in the field after the word (delete_extra = 1).
+        // If key was held (Enter/Tab), it is NOT in the field yet (delete_extra = 0), and reinject delivers it after!
+        const std::size_t delete_extra = held ? 0 : (b_vk == VK_SPACE ? 1 : 0);
+        const std::wstring suffix_boundary = held ? L"" : (b_vk == VK_SPACE ? L" " : L"");
 
-        // 1. TextFixes: Two initial capitals (e.g. "ПРивет" -> "Привет", "TWo" -> "Two")
+        // 1. Two initial capitals fix ("ПРивет" -> "Привет")
         if (settings && settings->fix_two_caps()) {
-            auto two_caps = fix_two_caps(typed, source, true);
-            if (two_caps && *two_caps != typed) {
-                if (replace_text(keys.size() + 1, *two_caps + boundary_str)) {
-                    screen_text = *two_caps + boundary_str;
-                    alternate_text = typed + boundary_str;
-                    screen_layout = source;
-                    alternate_layout = source;
-                    undo_available = true;
-                    clear_all();
+            if (auto two_caps = fix_two_caps(typed, source, true); two_caps && *two_caps != typed) {
+                if (replace_typed_universal(typed.size() + delete_extra, *two_caps + suffix_boundary, input_target)) {
+                    record_conversion(*two_caps + suffix_boundary, typed + suffix_boundary,
+                                      source, source, foreground, true, false);
                     return;
                 }
             }
         }
 
-        // 2. TextFixes: Misplaced dot/comma in numbers (e.g. "1ю8" -> "1.8", "5б2" -> "5,2")
+        // 2. Number separator fix ("1ю8" -> "1.8", "5б2" -> "5,2")
         if (settings && settings->fix_numbers()) {
-            auto num = fix_number(keys, typed, target);
-            if (num && *num != typed) {
-                if (replace_text(keys.size() + 1, *num + boundary_str)) {
-                    screen_text = *num + boundary_str;
-                    alternate_text = typed + boundary_str;
-                    screen_layout = source;
-                    alternate_layout = source;
-                    undo_available = true;
-                    clear_all();
+            if (auto num = fix_number(keys, typed, target); num && *num != typed) {
+                if (replace_typed_universal(typed.size() + delete_extra, *num + suffix_boundary, input_target)) {
+                    record_conversion(*num + suffix_boundary, typed + suffix_boundary,
+                                      source, source, foreground, true, false);
                     return;
                 }
             }
         }
 
-        // 3. Layout Auto-Conversion (Space / Enter / Tab)
-        if (settings && settings->auto_convert()) {
-            std::wstring converted;
-            if (translate_keys(keys, keys.size(), target, converted) && !converted.empty() && converted != typed) {
-                bool caps = true;
-                for (const auto& k : keys) {
-                    if (!k.caps) { caps = false; break; }
-                }
-                if (should_auto_convert(typed, converted, source, target, caps)) {
-                    std::wstring final_converted = converted;
-                    if (settings->fix_two_caps()) {
-                        auto fixed_target = fix_two_caps(converted, target, true);
-                        if (fixed_target) final_converted = *fixed_target;
-                    }
+        // 3. Auto-Conversion (Upstream 3.5.1 full pipeline)
+        if (!settings || !settings->auto_convert()) return;
 
-                    if (replace_text(keys.size() + 1, final_converted + boundary_str)) {
-                        switch_layout(target);
-                        screen_text = final_converted + boundary_str;
-                        alternate_text = typed + boundary_str;
-                        screen_layout = target;
-                        alternate_layout = source;
-                        undo_available = true;
-                        clear_all();
-                        return;
+        std::wstring converted;
+        if (!translate_keys(keys, keys.size(), target, converted) || converted.empty() || converted == typed) {
+            return;
+        }
+
+        bool caps = true;
+        for (const auto& k : keys) {
+            if (!k.caps) {
+                caps = false;
+                break;
+            }
+        }
+
+        const auto short_mode = settings->short_word_mode();
+        if (typed.size() == 2 && short_mode == ShortWordMode::Off) {
+            return;
+        }
+
+        auto never_fn = [](std::wstring_view w, void* ctx) noexcept -> bool {
+            return static_cast<const Impl*>(ctx)->is_word_excepted(w);
+        };
+
+        const auto plan = plan_auto_convert(typed, converted, source, target, caps, never_fn, this);
+        if (plan.should_convert) {
+            std::wstring final_text = plan.replacement;
+            if (settings->fix_two_caps() && plan.core_length >= 3) {
+                const std::wstring_view core(final_text.data(), (std::min)(plan.core_length, final_text.size()));
+                if (auto fixed_caps = fix_two_caps(core, target, true)) {
+                    final_text = *fixed_caps + final_text.substr(core.size());
+                }
+            }
+
+            // NeighborWords retroactive fix: e.g. "dj gfitn " -> "во пашет ", "b ghbdtn " -> "и привет ".
+            std::wstring full_orig = typed;
+            std::wstring full_repl = final_text;
+            if (short_mode == ShortWordMode::NeighborWords && !prev_word.empty() && prev_word.size() <= 2 &&
+                boundary_count == 1 && buffer.current_line().size() >= prev_word.size() + 1 + keys.size()) {
+                // Check the word right before `keys` (remember `prev_word` was overwritten at Space time,
+                // so read from `buffer.current_line()` right before `keys` + space!).
+                const auto& line = buffer.current_line();
+                const std::size_t tail_len = keys.size() + (b_vk == VK_SPACE ? 1 : 0);
+                if (line.size() > tail_len + 1 && line[line.size() - tail_len - 1].vk == VK_SPACE) {
+                    const std::size_t prev_end = line.size() - tail_len - 1;
+                    std::size_t prev_start = prev_end;
+                    while (prev_start > 0 && line[prev_start - 1].vk != VK_SPACE) --prev_start;
+                    const std::size_t prev_len = prev_end - prev_start;
+                    if (prev_len >= 1 && prev_len <= 2) {
+                        std::vector<TypedKey> pkeys(line.begin() + static_cast<std::ptrdiff_t>(prev_start),
+                                                    line.begin() + static_cast<std::ptrdiff_t>(prev_end));
+                        std::wstring p_typed, p_conv;
+                        if (translate_keys(pkeys, pkeys.size(), source, p_typed) &&
+                            translate_keys(pkeys, pkeys.size(), target, p_conv) &&
+                            p_typed != p_conv && !is_word_excepted(p_typed)) {
+                            const LANGID dst_lang = PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(target)));
+                            const std::wstring p_low = lower_copy(p_conv);
+                            const bool p_valid = (p_conv.size() == 1)
+                                                     ? (dst_lang == LANG_RUSSIAN ? is_single_letter_ru_word(p_conv[0])
+                                                                                 : is_single_letter_en_word(p_conv[0]))
+                                                     : is_common_short_word_for_layout(p_low, target);
+                            if (p_valid) {
+                                full_orig = p_typed + L" " + typed;
+                                full_repl = p_conv + L" " + final_text;
+                            }
+                        }
                     }
                 }
             }
+
+            if (replace_typed_universal(full_orig.size() + delete_extra, full_repl + suffix_boundary,
+                                        input_target, target)) {
+                record_conversion(full_repl + suffix_boundary, full_orig + suffix_boundary,
+                                  target, source, foreground, true, false);
+                if (settings->sound_on_switch()) MessageBeep(MB_OK);
+                return;
+            }
+        }
+    }
+
+    // Upstream PR #52 Instant Conversion (on 3rd-6th keystroke, zero Bloom FP, with phrase-tail & Undo!).
+    void on_instant_triggered(std::uint64_t generation) noexcept {
+        if (!enabled || !settings || !settings->auto_convert() || !settings->instant_convert()) return;
+        if (word_handled || suppress_auto_until_boundary || generation != input_generation) return;
+
+        const auto keys = buffer.current_word();
+        if (keys.size() < 3 || keys.size() > 6) return;
+
+        const auto input_target = word_target;
+        const HKL source = input_target.layout;
+        const HKL target = target_layout(source);
+        if (!source || !target) return;
+
+        const LANGID src_lang = PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(source)));
+        const LANGID dst_lang = PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(target)));
+        if (!((src_lang == LANG_ENGLISH && dst_lang == LANG_RUSSIAN) ||
+              (src_lang == LANG_RUSSIAN && dst_lang == LANG_ENGLISH))) {
+            return;
+        }
+
+        std::wstring typed, converted;
+        if (!translate_keys(keys, keys.size(), source, typed) ||
+            !translate_keys(keys, keys.size(), target, converted)) {
+            return;
+        }
+
+        bool caps = true;
+        for (const auto& k : keys) {
+            if (!k.caps) {
+                caps = false;
+                break;
+            }
+        }
+
+        // Fast pure-memory check FIRST (~200 ns); pay for OS/policy checks ONLY on positive hit!
+        if (!instant_switch::should_instant_convert(typed, converted, src_lang == LANG_RUSSIAN, caps)) {
+            return;
+        }
+
+        // Check exceptions (prefix check because word is still being typed!) & window policy.
+        if (is_prefix_excepted(typed) || is_prefix_excepted(converted)) return;
+        if (!auto_allowed_for_window(input_target.foreground)) return;
+        if (GetForegroundWindow() != input_target.foreground || generation != input_generation) return;
+
+        // PR #52 Phrase-tail retroactive fix (e.g. "dj gfitn" -> "во пашет", "b ghb" -> "и при"):
+        // If immediately preceded by a single 1-2 letter ambiguous word + 1 space, fix both together!
+        std::wstring full_orig = typed;
+        std::wstring full_conv = converted;
+        if (!prev_word.empty() && prev_word.size() <= 2 && boundary_count == 1 &&
+            buffer.current_line().size() == prev_word.size() + 1 + keys.size()) {
+            std::wstring prev_typed, prev_conv;
+            if (translate_keys(prev_word, prev_word.size(), source, prev_typed) &&
+                translate_keys(prev_word, prev_word.size(), target, prev_conv) &&
+                prev_typed != prev_conv) {
+                const std::wstring prev_conv_low = lower_copy(prev_conv);
+                bool prev_is_valid_dst = false;
+                if (prev_conv.size() == 1) {
+                    prev_is_valid_dst = (dst_lang == LANG_RUSSIAN)
+                                            ? is_single_letter_ru_word(prev_conv[0])
+                                            : is_single_letter_en_word(prev_conv[0]);
+                } else if (prev_conv.size() == 2) {
+                    prev_is_valid_dst = is_common_short_word_for_layout(prev_conv_low, target);
+                }
+                if (prev_is_valid_dst) {
+                    full_orig = prev_typed + L" " + typed;
+                    full_conv = prev_conv + L" " + converted;
+                }
+            }
+        }
+
+        if (replace_typed_universal(full_orig.size(), full_conv, input_target, target)) {
+            record_conversion(full_conv, full_orig, target, source, input_target.foreground, true, true);
+            word_handled = true;
+            suppress_auto_until_boundary = true;
+            if (settings->sound_on_switch()) MessageBeep(MB_OK);
         }
     }
 
     void switch_layout_direct() noexcept {
         if (!enabled) return;
+        if (is_protected_foreground()) return;
         const HKL source = current_layout();
         const HKL target = target_layout(source);
         if (!source || !target) return;
@@ -949,346 +1692,339 @@ struct Engine::Impl {
     }
 
     bool convert_buffered_line() noexcept {
-        const auto& line_keys = buffer.current_line();
+        const auto line_keys = buffer.current_line();
         if (line_keys.empty()) return false;
-        const HWND foreground = GetForegroundWindow();
-        if (word_owner && foreground != word_owner) {
+        const auto target = capture_input_target();
+        if (!word_owner || target.foreground != word_owner) {
             clear_all();
             return false;
         }
 
-        const HKL source = current_layout();
-        const HKL target = target_layout(source);
-        if (!source || !target) return false;
+        const HKL source = word_target.layout ? word_target.layout : target.layout;
+        const HKL dest = target_layout(source);
+        if (!source || !dest) return false;
 
-        std::wstring original;
-        std::wstring converted;
-        if (!translate_keys(line_keys, line_keys.size(), source, original) || original.empty()) {
-            return false;
+        std::wstring original, converted;
+        if (!translate_keys(line_keys, line_keys.size(), source, original) || original.empty()) return false;
+        if (!translate_keys(line_keys, line_keys.size(), dest, converted) || converted.empty() ||
+            converted == original) {
+            converted = convert_text_bidirectional(original, source, dest);
         }
-
-        if (!translate_keys(line_keys, line_keys.size(), target, converted) || converted.empty() || converted == original) {
-            converted = convert_text_bidirectional(original, source, target);
-        }
-
         if (converted.empty() || converted == original) return false;
 
-        const std::size_t to_delete = line_keys.size();
-        if (!replace_text(to_delete, converted)) return false;
+        if (!replace_typed_universal(original.size(), converted, target, dest)) return false;
 
-        switch_layout(target);
-
-        screen_text = std::move(converted);
-        alternate_text = std::move(original);
-        screen_layout = target;
-        alternate_layout = source;
-        undo_available = true;
-
-        clear_all();
-
+        record_conversion(std::move(converted), std::move(original), dest, source, target.foreground, false, false);
         if (settings && settings->sound_on_switch()) MessageBeep(MB_OK);
         return true;
     }
 
     bool convert_buffered_word() noexcept {
-        const auto& word = buffer.current_word();
+        const auto word = buffer.current_word();
         if (word.empty()) return false;
-        const HWND foreground = GetForegroundWindow();
-        if (word_owner && foreground != word_owner) return false;
+        const auto target = capture_input_target();
+        if (!word_owner || target.foreground != word_owner) return false;
 
-        const HKL source = current_layout();
-        const HKL target = target_layout(source);
-        if (!source || !target) return false;
+        const HKL source = word_target.layout ? word_target.layout : target.layout;
+        const HKL dest = target_layout(source);
+        if (!source || !dest) return false;
 
         std::size_t core_count = word.size();
         std::wstring suffix;
         while (core_count > 0) {
-            wchar_t source_character{};
-            if (!translate_key(word[core_count - 1], source, source_character) ||
-                !is_trailing_punctuation(source_character))
-                break;
-            suffix.insert(suffix.begin(), source_character);
+            wchar_t ch{};
+            if (!translate_key(word[core_count - 1], source, ch) || !is_trailing_punctuation(ch)) break;
+            suffix.insert(suffix.begin(), ch);
             --core_count;
         }
-        if (core_count == 0) return false;
+        if (core_count == 0) core_count = word.size(), suffix.clear();
 
-        std::wstring original;
-        std::wstring converted;
+        std::wstring original, converted;
         if (!translate_keys(word, core_count, source, original) ||
-            !translate_keys(word, core_count, target, converted) || converted.empty())
+            !translate_keys(word, core_count, dest, converted) || converted.empty()) {
             return false;
+        }
         original += suffix;
         converted += suffix;
         if (original == converted) return false;
 
-        if (!replace_text(word.size(), converted)) return false;
-        switch_layout(target);
+        if (!replace_typed_universal(original.size(), converted, target, dest)) return false;
 
-        screen_text = std::move(converted);
-        alternate_text = std::move(original);
-        screen_layout = target;
-        alternate_layout = source;
-        undo_available = true;
-        clear_all();
+        record_conversion(std::move(converted), std::move(original), dest, source, target.foreground, false, false);
         if (settings && settings->sound_on_switch()) MessageBeep(MB_OK);
         return true;
     }
 
     bool convert_prev_word_boundary() noexcept {
         if (prev_word.empty() || boundary_count <= 0) return false;
-        const HWND foreground = GetForegroundWindow();
-        if (word_owner && word_owner != foreground) return false;
+        const auto target = capture_input_target();
+        if (!word_owner || word_owner != target.foreground) return false;
 
-        const HKL source = current_layout();
-        const HKL target = target_layout(source);
-        if (!source || !target) return false;
+        const HKL source = word_target.layout ? word_target.layout : target.layout;
+        const HKL dest = target_layout(source);
+        if (!source || !dest) return false;
 
         std::size_t core_count = prev_word.size();
         std::wstring suffix;
         while (core_count > 0) {
-            wchar_t source_character{};
-            if (!translate_key(prev_word[core_count - 1], source, source_character) ||
-                !is_trailing_punctuation(source_character))
-                break;
-            suffix.insert(suffix.begin(), source_character);
+            wchar_t ch{};
+            if (!translate_key(prev_word[core_count - 1], source, ch) || !is_trailing_punctuation(ch)) break;
+            suffix.insert(suffix.begin(), ch);
             --core_count;
         }
-        if (core_count == 0) return false;
+        if (core_count == 0) core_count = prev_word.size(), suffix.clear();
 
-        std::wstring original;
-        std::wstring converted;
+        std::wstring original, converted;
         if (!translate_keys(prev_word, core_count, source, original) ||
-            !translate_keys(prev_word, core_count, target, converted) || converted.empty())
+            !translate_keys(prev_word, core_count, dest, converted) || converted.empty()) {
             return false;
+        }
         original += suffix;
         converted += suffix;
-        std::wstring spaces(static_cast<std::size_t>(boundary_count), L' ');
-        const std::size_t to_delete = prev_word.size() + boundary_count;
-        if (!replace_text(to_delete, converted + spaces)) return false;
+        const std::wstring spaces(static_cast<std::size_t>(boundary_count), L' ');
 
-        switch_layout(target);
-        screen_text = converted + spaces;
-        alternate_text = original + spaces;
-        screen_layout = target;
-        alternate_layout = source;
-        undo_available = true;
-        prev_word.clear();
-        boundary_count = 0;
-        clear_all();
+        if (!replace_typed_universal(original.size() + spaces.size(), converted + spaces, target, dest)) {
+            return false;
+        }
+        record_conversion(converted + spaces, original + spaces, dest, source, target.foreground, false, false);
+        if (settings && settings->sound_on_switch()) MessageBeep(MB_OK);
+        return true;
+    }
+
+    bool perform_undo() noexcept {
+        if (!undo_available || screen_text.empty() || alternate_text.empty()) return false;
+        const auto target = capture_input_target();
+        if (!target.foreground || (undo_owner && target.foreground != undo_owner)) {
+            clear_all();
+            return false;
+        }
+
+        const std::wstring cur = screen_text;
+        const std::wstring prev = alternate_text;
+        const HKL cur_layout = screen_layout;
+        const HKL prev_layout = alternate_layout;
+        const bool was_auto = last_conversion_was_auto;
+        const bool was_instant = last_conversion_was_instant;
+
+        if (!replace_typed_universal(cur.size(), prev, target, prev_layout)) {
+            clear_all();
+            return false;
+        }
+
+        // Session Auto-Learning: if user immediately undid an auto/instant conversion,
+        // remember this word for the session so RuSwitcher never fights the user twice!
+        if (was_auto) {
+            std::wstring_view raw = prev;
+            while (!raw.empty() && raw.back() == L' ') raw.remove_suffix(1);
+            const auto sp = raw.find_last_of(L' ');
+            if (sp != std::wstring_view::npos) raw.remove_prefix(sp + 1);
+            if (!raw.empty()) {
+                session_exceptions.insert(lower_copy(raw));
+                last_auto_word_orig.assign(raw);
+            }
+        }
+
+        record_conversion(prev, cur, prev_layout, cur_layout, target.foreground, false, false);
+        if (was_instant) {
+            suppress_auto_until_boundary = true;
+            word_handled = true;
+        }
         if (settings && settings->sound_on_switch()) MessageBeep(MB_OK);
         return true;
     }
 
     void convert_or_undo() noexcept {
         if (!enabled) return;
-        if (is_protected_foreground()) {
-            log_event(L"trigger blocked: protected field");
-            clear_all();
-            return;
+        if (physical_modifiers_down()) return;
+        if (is_protected_foreground()) return;
+
+        // 1. Undo / Reconvert immediately after a conversion (works in ALL apps!)
+        if (undo_available && buffer.is_line_empty()) {
+            if (perform_undo()) return;
         }
 
-        // 1. Undo / Reconvert
-        if (undo_available && buffer.is_line_empty()) {
-            if (replace_text(editing_length(screen_text), alternate_text)) {
-                switch_layout(alternate_layout);
-                std::swap(screen_text, alternate_text);
-                std::swap(screen_layout, alternate_layout);
+        // 2. If buffer is empty, check for active text selection first (e.g. highlighted with mouse / Shift+Arrows).
+        if (buffer.is_line_empty()) {
+            bool had_sel = false;
+            if (convert_selection(true, &had_sel)) {
+                if (settings && settings->sound_on_switch()) MessageBeep(MB_OK);
+                return;
             }
-            return;
+            if (had_sel) return;
         }
 
         const ConversionScope scope = settings ? settings->conversion_scope() : ConversionScope::Word;
-        const HWND foreground = GetForegroundWindow();
-
-        // 2. Decide trigger action using canonical TriggerRouting
         const TriggerAction action = decide_trigger_action(
             scope, undo_available, buffer.current_word().size(), buffer.current_line().size());
 
         switch (action) {
-            case TriggerAction::Reconvert: {
-                if (replace_text(editing_length(screen_text), alternate_text)) {
-                    switch_layout(alternate_layout);
-                    std::swap(screen_text, alternate_text);
-                    std::swap(screen_layout, alternate_layout);
-                }
-                return;
-            }
-            case TriggerAction::BufferedLine: {
+            case TriggerAction::Reconvert:
+                if (perform_undo()) return;
+                break;
+            case TriggerAction::BufferedLine:
                 if (convert_buffered_line()) return;
                 break;
-            }
-            case TriggerAction::BufferedWord: {
+            case TriggerAction::BufferedWord:
                 if (convert_buffered_word()) return;
                 break;
-            }
-            case TriggerAction::SystemLine: {
+            case TriggerAction::SystemLine:
                 convert_line();
                 return;
-            }
             case TriggerAction::SelectedText:
             default:
                 break;
         }
 
-        // Fallback for Word mode when word is empty but was just ended with space
-        if (scope == ConversionScope::Word && buffer.is_empty() && !prev_word.empty() &&
-            boundary_count > 0 && word_owner == foreground) {
+        // Word mode right after Space: convert the word before the space(s).
+        if (scope == ConversionScope::Word && buffer.is_empty() && !prev_word.empty() && boundary_count > 0) {
             if (convert_prev_word_boundary()) return;
         }
 
-        // Fallback: try selection conversion
-        if (convert_selection(true)) {
+        // Fallback: check selection once more, otherwise switch layout directly (never silently fail!).
+        bool had_sel = false;
+        if (convert_selection(true, &had_sel)) {
             if (settings && settings->sound_on_switch()) MessageBeep(MB_OK);
             return;
         }
-
-        // Fallback: if nothing selected and buffer is empty, switch layout directly!
-        const HKL source = current_layout();
-        const HKL target = target_layout(source);
-        if (source && target) {
-            switch_layout(target);
-            clear_all();
-            if (settings && settings->sound_on_switch()) MessageBeep(MB_OK);
+        if (!had_sel) {
+            switch_layout_direct();
         }
     }
 
     void convert_line() noexcept {
-        if (!enabled) return;
+        if (!enabled || physical_modifiers_down()) return;
         restore_target_focus(last_foreground, message_window);
         if (is_protected_foreground()) return;
+        const auto target = capture_input_target();
+        if (!target.foreground) return;
 
-        // 1. If we have a buffered line from continuous typing, convert it!
-        if (!buffer.is_line_empty()) {
-            if (convert_buffered_line()) return;
-        }
+        bool had_sel = false;
+        if (convert_selection(true, &had_sel, &target)) return;
+        if (had_sel) return;
 
-        clear_all();
+        if (!buffer.is_line_empty() && convert_buffered_line()) return;
 
-        // 2. Terminals do not support GUI line selection (Home -> Shift+End); fallback to direct layout switch
-        const HWND foreground = GetForegroundWindow();
-        const std::wstring proc_name = get_window_process_name(foreground);
-        if (is_terminal_process(proc_name)) {
-            const HKL source = current_layout();
-            const HKL target = target_layout(source);
-            if (source && target) {
-                switch_layout(target);
-                if (settings && settings->sound_on_switch()) MessageBeep(MB_OK);
-            }
+        // Never send Home -> Shift+End + Ctrl+C to terminals!
+        if (is_terminal_window(target.foreground)) {
+            switch_layout_direct();
             return;
         }
 
-        // 3. If text was already selected (e.g. user selected it with mouse), convert selection
-        if (convert_selection(true)) return;
-
-        // 4. Select current line (Home -> Shift+End)
-        if (!send_line_selection()) return;
-        Sleep(30);
-
-        bool had_selection = false;
-        if (!convert_selection(true, &had_selection)) {
-            // Unselect on no-op so line does not stay highlighted only if text was actually selected
-            if (had_selection) {
-                INPUT unsel[]{key_input(VK_RIGHT, 0, 0), key_input(VK_RIGHT, 0, KEYEVENTF_KEYUP)};
-                SendInput(static_cast<UINT>(std::size(unsel)), unsel, sizeof(INPUT));
-            }
-        }
+        // Select current line via Home -> Shift+End and convert through protected clipboard.
+        INPUT sel[] = {
+            key_input(VK_HOME, 0, 0),
+            key_input(VK_HOME, 0, KEYEVENTF_KEYUP),
+            key_input(VK_LSHIFT, 0, 0),
+            key_input(VK_END, 0, 0),
+            key_input(VK_END, 0, KEYEVENTF_KEYUP),
+            key_input(VK_LSHIFT, 0, KEYEVENTF_KEYUP),
+        };
+        SendInput(static_cast<UINT>(std::size(sel)), sel, sizeof(INPUT));
+        sleep_precise_ms(20);
+        convert_selection(true, nullptr, &target);
     }
 
     void change_case() noexcept {
-        if (!enabled) return;
+        if (!enabled || physical_modifiers_down()) return;
         restore_target_focus(last_foreground, message_window);
         if (is_protected_foreground()) return;
+        const auto target = capture_input_target();
+        if (!target.foreground) return;
 
-        const HWND foreground = GetForegroundWindow();
-        if (!buffer.is_empty() && word_owner && word_owner == foreground) {
-            const HKL layout = current_layout();
+        bool had_sel = false;
+        if (convert_selection(false, &had_sel, &target, true)) return;
+        if (had_sel) return;
+
+        if (!buffer.is_empty() && word_owner == target.foreground) {
+            const HKL layout = word_target.layout ? word_target.layout : target.layout;
             std::wstring original;
-            if (translate_keys(buffer.current_word(), buffer.current_word().size(), layout, original) && !original.empty()) {
-                std::wstring next = next_case(original);
+            if (translate_keys(buffer.current_word(), buffer.current_word().size(), layout, original) &&
+                !original.empty()) {
+                const std::wstring next = next_case(original);
                 if (next != original) {
-                    if (replace_text(buffer.current_word().size(), next)) {
-                        clear_all();
-                        return;
-                    }
-                }
-            }
-        }
-
-        ClipboardSnapshot clipboard;
-        if (!clipboard.capture()) return;
-
-        std::wstring selected;
-        // 1. If text was already selected
-        if (copy_current_selection(selected) && !selected.empty() && has_letter(selected)) {
-            std::wstring next = next_case(selected);
-            if (next != selected) {
-                if (paste_text(next)) {
-                    Sleep(30);
-                    clipboard.restore();
+                    replace_typed_universal(original.size(), next, target);
                     clear_all();
-                    return;
                 }
             }
         }
-
-        const std::wstring proc_name = get_window_process_name(foreground);
-        if (is_terminal_process(proc_name)) {
-            // Terminals do not support GUI word selection via Ctrl+Shift+Left
-            clipboard.restore();
-            return;
-        }
-
-        // 2. Select the word to the left of caret (Ctrl+Shift+Left)
-        if (send_word_selection(true)) {
-            Sleep(25);
-            if (copy_current_selection(selected) && !selected.empty() && has_letter(selected)) {
-                std::wstring next = next_case(selected);
-                if (next != selected) {
-                    if (paste_text(next)) {
-                        Sleep(30);
-                        clipboard.restore();
-                        clear_all();
-                        return;
-                    }
-                }
-            }
-            // Collapse selection
-            INPUT unsel[]{key_input(VK_RIGHT, 0, 0), key_input(VK_RIGHT, 0, KEYEVENTF_KEYUP)};
-            SendInput(static_cast<UINT>(std::size(unsel)), unsel, sizeof(INPUT));
-        }
-
-        // 3. Fallback: try selecting word to the right (if cursor was at start of word)
-        if (send_word_selection(false)) {
-            Sleep(25);
-            if (copy_current_selection(selected) && !selected.empty() && has_letter(selected)) {
-                std::wstring next = next_case(selected);
-                if (next != selected) {
-                    if (paste_text(next)) {
-                        Sleep(30);
-                        clipboard.restore();
-                        clear_all();
-                        return;
-                    }
-                }
-            }
-            // Collapse selection
-            INPUT unsel[]{key_input(VK_LEFT, 0, 0), key_input(VK_LEFT, 0, KEYEVENTF_KEYUP)};
-            SendInput(static_cast<UINT>(std::size(unsel)), unsel, sizeof(INPUT));
-        }
-
-        clipboard.restore();
     }
 
     ~Impl() {
-        if (focus_hook) UnhookWinEvent(focus_hook);
-        if (foreground_hook) UnhookWinEvent(foreground_hook);
-        if (mouse_hook) UnhookWindowsHookEx(mouse_hook);
-        if (keyboard_hook) UnhookWindowsHookEx(keyboard_hook);
+        holding_keys.store(false, std::memory_order_release);
+        if (hook_thread) {
+            PostThreadMessageW(hook_thread_id, WM_QUIT, 0, 0);
+            WaitForSingleObject(hook_thread, 2000);
+            CloseHandle(hook_thread);
+        }
+        if (hook_ready) CloseHandle(hook_ready);
+        if (hook_thread) stop_input_protection();
         if (instance == this) instance = nullptr;
     }
 };
 
 Engine::Impl* Engine::Impl::instance = nullptr;
+
+#ifdef RUSWITCHER_TESTING
+bool run_engine_state_tests() {
+    // 1. Record conversion & clear_all
+    Engine::Impl state(nullptr, nullptr);
+    state.record_conversion(L"привет", L"ghbdtn", nullptr, nullptr, nullptr, true, false);
+    if (!state.undo_available || state.screen_text != L"привет" || state.alternate_text != L"ghbdtn") {
+        return false;
+    }
+    if (state.last_auto_word_orig != L"ghbdtn") return false;
+    state.clear_all();
+    if (state.undo_available || !state.screen_text.empty() || !state.alternate_text.empty()) return false;
+
+    // 2. Numpad / navigation keys invalidate buffer
+    for (DWORD vk = VK_NUMPAD0; vk <= VK_DIVIDE; ++vk) {
+        if (!invalidates_buffer(vk)) return false;
+    }
+
+    // 3. Disabled engine ignores keystrokes
+    state.enabled = false;
+    state.on_key_down('A', 0, 0, false);
+    if (!state.buffer.is_empty()) return false;
+
+    // 4. Double-tap hold-time guard (upstream bf0f63f):
+    //    Holding Ctrl for 500ms must NOT count as a tap!
+    state.enabled = true;
+    state.event_time = 1000;
+    state.on_key_down(VK_LCONTROL, 0, 0, false);
+    state.event_time = 1500;  // Held 500ms (> kMaxTapHoldMs)
+    state.on_key_up(VK_LCONTROL);
+    if (state.ctrl_tracker.last_tap != 0) return false;
+
+    // Quick tap (80ms) DOES arm last_tap, and second quick tap within 380ms triggers!
+    state.event_time = 2000;
+    state.on_key_down(VK_LCONTROL, 0, 0, false);
+    state.event_time = 2080;
+    state.on_key_up(VK_LCONTROL);
+    if (state.ctrl_tracker.last_tap != 2080) return false;
+
+    // 5. Backspace updates word & line buffer instead of wiping everything!
+    const HKL en = reinterpret_cast<HKL>(static_cast<ULONG_PTR>(0x04090409));
+    state.event_target = {reinterpret_cast<HWND>(1), reinterpret_cast<HWND>(1), 1, en};
+    state.word_owner = state.event_target.foreground;
+    state.word_target = state.event_target;
+    state.buffer.append(TypedKey{'A', 0x1E, false, false});
+    state.buffer.append(TypedKey{'B', 0x30, false, false});
+    state.buffer.append(TypedKey{'C', 0x2E, false, false});
+    state.event_shortcut = false;
+    state.on_key_down(VK_BACK, 0x0E, 0, false);
+    if (state.buffer.current_word().size() != 2 || state.buffer.current_line().size() != 2) {
+        return false;
+    }
+
+    // 6. Session exception learning & prefix exception matching
+    state.session_exceptions.insert(L"рщгыу");
+    if (!state.is_word_excepted(L"РЩГЫУ")) return false;
+    if (!state.is_prefix_excepted(L"рщг")) return false;
+    if (state.is_word_excepted(L"ghbdtn")) return false;
+
+    return true;
+}
+#endif
 
 Engine::Engine(HWND message_window, Settings* settings) noexcept
     : impl_(new Impl(message_window, settings)) {}
@@ -1299,19 +2035,52 @@ void Engine::switch_layout_direct() noexcept { impl_->switch_layout_direct(); }
 void Engine::convert_line() noexcept { impl_->convert_line(); }
 void Engine::change_case() noexcept { impl_->change_case(); }
 void Engine::on_boundary_triggered() noexcept { impl_->on_boundary_triggered(); }
+void Engine::on_instant_triggered(std::uint64_t generation) noexcept { impl_->on_instant_triggered(generation); }
+void Engine::drain_input() noexcept { impl_->drain_input(); }
+void Engine::refresh_hotkeys() noexcept { impl_->refresh_hotkeys(); }
+void Engine::poll_deferred() noexcept { impl_->poll_deferred(); }
+bool Engine::consume_action(UINT message, std::uint64_t id) noexcept { return impl_->consume_action(message, id); }
+
 void Engine::set_enabled(bool enabled) noexcept {
+    impl_->hook_enabled.store(false, std::memory_order_release);
+    impl_->refresh_hotkeys();
+    impl_->enable_epoch.fetch_add(1, std::memory_order_acq_rel);
+    impl_->action_pending = false;
+    impl_->suppress_auto_until_boundary = false;
     impl_->enabled = enabled;
-    if (!enabled) impl_->clear_all();
+    impl_->clear_all();
+    impl_->ctrl_tracker = {};
+    impl_->shift_tracker = {};
+    impl_->alt_tracker = {};
+    impl_->hook_enabled.store(enabled, std::memory_order_release);
 }
+
 bool Engine::enabled() const noexcept { return impl_->enabled; }
+
 void Engine::set_layout_pair(HKL first, HKL second) noexcept {
     impl_->first_layout = first;
     impl_->second_layout = second;
     impl_->clear_all();
 }
+
 void Engine::remember_foreground() noexcept {
     const HWND current = GetForegroundWindow();
-    if (useful_foreground(current, impl_->message_window)) impl_->last_foreground = current;
+    if (useful_foreground(current, impl_->message_window)) {
+        impl_->last_foreground = current;
+        impl_->last_foreground_proc = get_window_process_name(current);
+    }
+}
+
+std::wstring Engine::last_foreground_process() const {
+    return impl_->last_foreground_proc;
+}
+
+std::wstring Engine::last_auto_word() const {
+    return impl_->last_auto_word_orig;
+}
+
+HKL Engine::active_layout() const noexcept {
+    return current_layout();
 }
 
 }  // namespace ruswitcher

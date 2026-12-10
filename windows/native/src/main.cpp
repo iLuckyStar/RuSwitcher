@@ -2,6 +2,8 @@
 #include <ole2.h>
 #include <windows.h>
 
+#include "diagnostics.h"
+#include "dict.h"
 #include "engine.h"
 #include "settings.h"
 #include "tray.h"
@@ -12,13 +14,19 @@ constexpr UINT kBoundaryMessage = WM_APP + 3;
 constexpr UINT kSwitchMessage = WM_APP + 4;
 constexpr UINT kCaseMessage = WM_APP + 5;
 constexpr UINT kLineMessage = WM_APP + 6;
+constexpr UINT kInstantMessage = WM_APP + 7;
+constexpr UINT kInputMessage = WM_APP + 8;
 
 ruswitcher::Engine* g_engine{};
 ruswitcher::Tray* g_tray{};
 
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) noexcept {
+    if (message == kInputMessage && g_engine) {
+        g_engine->drain_input();
+        return 0;
+    }
     if (message == kTriggerMessage && g_engine) {
-        g_engine->convert_or_undo();
+        if (g_engine->consume_action(message, static_cast<std::uint64_t>(wparam))) g_engine->convert_or_undo();
         return 0;
     }
     if (message == kBoundaryMessage && g_engine) {
@@ -26,22 +34,40 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         return 0;
     }
     if (message == kSwitchMessage && g_engine) {
-        g_engine->switch_layout_direct();
+        if (g_engine->consume_action(message, static_cast<std::uint64_t>(wparam))) g_engine->switch_layout_direct();
+        if (g_tray) g_tray->update_indicator();
         return 0;
     }
     if (message == kCaseMessage && g_engine) {
-        g_engine->change_case();
+        if (g_engine->consume_action(message, static_cast<std::uint64_t>(wparam))) g_engine->change_case();
         return 0;
     }
     if (message == kLineMessage && g_engine) {
         g_engine->convert_line();
         return 0;
     }
+    if (message == kInstantMessage && g_engine) {
+        g_engine->on_instant_triggered(static_cast<std::uint64_t>(wparam));
+        return 0;
+    }
+    if (message == WM_TIMER) {
+        if (g_engine) {
+            g_engine->refresh_hotkeys();
+            g_engine->poll_deferred();
+        }
+        if (g_tray) {
+            g_tray->update_indicator();
+        }
+        return 0;
+    }
     LRESULT result{};
-    if (g_tray && g_tray->handle(message, wparam, lparam, result)) return result;
+    if (g_tray && g_tray->handle(message, wparam, lparam, result)) {
+        if (g_engine) g_engine->refresh_hotkeys();
+        return result;
+    }
     return DefWindowProcW(window, message, wparam, lparam);
 }
-}
+}  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     HANDLE single_instance = CreateMutexW(nullptr, TRUE, L"Local\\RuSwitcher");
@@ -72,12 +98,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
 
     ruswitcher::Settings settings;
+    // Warm up offline 80k frequency dictionaries and Windows SpellChecker before first keystroke.
+    ruswitcher::Dict::warm_up();
+
     ruswitcher::Engine engine(window, &settings);
     engine.set_enabled(settings.enabled());
     engine.set_layout_pair(settings.first_layout(), settings.second_layout());
     g_engine = &engine;
     if (!engine.install()) {
-        MessageBoxW(nullptr, L"RuSwitcher could not install the input hooks.", L"RuSwitcher",
+        MessageBoxW(nullptr, L"RuSwitcher не смог установить системные хуки ввода.", L"RuSwitcher",
                     MB_OK | MB_ICONERROR);
         g_engine = nullptr;
         DestroyWindow(window);
@@ -89,7 +118,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     ruswitcher::Tray tray(window, instance, engine, settings);
     g_tray = &tray;
     if (!tray.show()) {
-        MessageBoxW(nullptr, L"RuSwitcher could not create its notification icon.", L"RuSwitcher",
+        MessageBoxW(nullptr, L"RuSwitcher не смог создать иконку в системном трее.", L"RuSwitcher",
                     MB_OK | MB_ICONERROR);
         g_tray = nullptr;
         g_engine = nullptr;
@@ -99,12 +128,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         return 1;
     }
 
+    SetTimer(window, 1, 200, nullptr);
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
 
+    KillTimer(window, 1);
     g_tray = nullptr;
     g_engine = nullptr;
     DestroyWindow(window);

@@ -34,6 +34,7 @@ inline bool is_typing_key(DWORD vk) noexcept {
 }
 
 inline bool invalidates_buffer(DWORD vk) noexcept {
+    if (vk >= VK_NUMPAD0 && vk <= VK_DIVIDE) return true;
     switch (vk) {
         case VK_DELETE:
         case VK_INSERT:
