@@ -22,6 +22,14 @@
   <a href="#русский">Русский</a> · <a href="#english">English</a> · <a href="macos/README.md">macOS Version</a>
 </p>
 
+<p align="center">
+  <a href="https://github.com/iLuckyStar/RuSwitcher/releases/download/win-v1.0.0/RuSwitcher-1.0.0-native-x64.exe"><b>⬇️ Скачать RuSwitcher.exe (v1.0.0 x64, 677 КБ)</b></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/iLuckyStar/RuSwitcher/releases/download/win-v1.0.0/RuSwitcher-1.0.0-native-x64.zip"><b>📦 Скачать ZIP-архив (338 КБ)</b></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/iLuckyStar/RuSwitcher/releases">Все релизы</a>
+</p>
+
 ---
 
 > **О проекте:**  
