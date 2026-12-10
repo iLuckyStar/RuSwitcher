@@ -1,13 +1,17 @@
 #include "tray.h"
 
 #include "engine.h"
+#include "input_safety.h"
 #include "settings.h"
 #include "settings_dialog.h"
 
 #include <shellapi.h>
 
+#include <string>
+
 namespace ruswitcher {
 namespace {
+
 constexpr UINT kTrayMessage = WM_APP + 2;
 
 constexpr UINT kCommandEnabled = 100;
@@ -16,7 +20,6 @@ constexpr UINT kCommandChangeCase = 102;
 constexpr UINT kCommandFixTwoCaps = 103;
 constexpr UINT kCommandFixNumbers = 104;
 constexpr UINT kCommandAutoConvert = 105;
-constexpr UINT kCommandWholeLine = 106;
 constexpr UINT kCommandSound = 107;
 constexpr UINT kCommandAutostart = 108;
 constexpr UINT kCommandSettings = 109;
@@ -27,27 +30,130 @@ constexpr UINT kCommandScopePhrase = 113;
 constexpr UINT kCommandScopeLine = 116;
 constexpr UINT kCommandWordEndEnterTab = 114;
 constexpr UINT kCommandPerAppLayout = 115;
+constexpr UINT kCommandInstantConvert = 117;
+constexpr UINT kCommandAllowInjectedInput = 118;
+constexpr UINT kCommandAutoInCodeEditors = 119;
+constexpr UINT kCommandTrayBadge = 120;
+constexpr UINT kCommandExcludeCurrentApp = 121;
+constexpr UINT kCommandAddLastWordException = 122;
+constexpr UINT kCommandDiagnosticLog = 123;
 
-constexpr UINT kTriggerBase = 200;      // 200..204
-constexpr UINT kSwitchBase = 210;       // 210..215
-constexpr UINT kCaseBase = 220;         // 220..224
-constexpr UINT kFirstLayoutBase = 300;  // 300..389
-constexpr UINT kSecondLayoutBase = 400; // 400..489
+constexpr UINT kTriggerBase = 200;       // 200..204
+constexpr UINT kSwitchBase = 210;        // 210..215
+constexpr UINT kCaseBase = 220;          // 220..224
+constexpr UINT kFirstLayoutBase = 300;   // 300..389
+constexpr UINT kSecondLayoutBase = 400;  // 400..489
 constexpr UINT kIconId = 1;
 
 UINT checked(bool value) noexcept { return MF_STRING | (value ? MF_CHECKED : MF_UNCHECKED); }
 
-std::wstring current_layout_display_name() {
-    const HWND foreground = GetForegroundWindow();
-    const DWORD thread = GetWindowThreadProcessId(foreground, nullptr);
-    const HKL hkl = GetKeyboardLayout(thread);
+std::wstring layout_short_code(HKL hkl) {
     const LANGID lang = PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(hkl)));
-    if (lang == LANG_RUSSIAN) return L"Русский";
-    if (lang == LANG_ENGLISH) return L"English";
-    if (lang == LANG_UKRAINIAN) return L"Українська";
-    if (lang == LANG_BELARUSIAN) return L"Беларуская";
+    if (lang == LANG_RUSSIAN) return L"РУ";
+    if (lang == LANG_ENGLISH) return L"EN";
+    if (lang == LANG_UKRAINIAN) return L"УК";
+    if (lang == LANG_BELARUSIAN) return L"БЕ";
+    if (lang == LANG_GERMAN) return L"DE";
+    if (lang == LANG_FRENCH) return L"FR";
+    if (lang == LANG_SPANISH) return L"ES";
+    if (lang == LANG_HEBREW) return L"HE";
+    return L"RS";
+}
+
+std::wstring layout_display_name(HKL hkl) {
+    const LANGID lang = PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(hkl)));
+    if (lang == LANG_RUSSIAN) return L"Русский (РУ)";
+    if (lang == LANG_ENGLISH) return L"English (EN)";
+    if (lang == LANG_UKRAINIAN) return L"Українська (УК)";
+    if (lang == LANG_BELARUSIAN) return L"Беларуская (БЕ)";
     if (lang == LANG_HEBREW) return L"עברית";
     return L"Активная";
+}
+
+// Create a crisp, DPI-aware rounded language badge icon (EN = blue, РУ = crimson, Paused = grey).
+HICON create_badge_icon(const std::wstring& code, bool enabled, bool is_russian) noexcept {
+    const int size = GetSystemMetrics(SM_CXSMICON);
+    if (size <= 0 || size > 128) return nullptr;
+
+    BITMAPV5HEADER bi{};
+    bi.bV5Size = sizeof(bi);
+    bi.bV5Width = size;
+    bi.bV5Height = -size;
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask = 0x00FF0000;
+    bi.bV5GreenMask = 0x0000FF00;
+    bi.bV5BlueMask = 0x000000FF;
+    bi.bV5AlphaMask = 0xFF000000;
+
+    HDC screen = GetDC(nullptr);
+    if (!screen) return nullptr;
+
+    void* bits = nullptr;
+    HBITMAP color_bmp = CreateDIBSection(screen, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!color_bmp || !bits) {
+        ReleaseDC(nullptr, screen);
+        return nullptr;
+    }
+
+    HDC mem = CreateCompatibleDC(screen);
+    HGDIOBJ old_bmp = SelectObject(mem, color_bmp);
+
+    // Fill transparent background
+    ZeroMemory(bits, static_cast<std::size_t>(size) * static_cast<std::size_t>(size) * 4);
+
+    // Rounded background tile
+    const COLORREF bg = !enabled ? RGB(105, 105, 112)
+                                 : (is_russian ? RGB(186, 44, 58) : RGB(28, 108, 212));
+    HBRUSH brush = CreateSolidBrush(bg);
+    HPEN pen = CreatePen(PS_SOLID, 1, bg);
+    HGDIOBJ old_brush = SelectObject(mem, brush);
+    HGDIOBJ old_pen = SelectObject(mem, pen);
+    const int radius = (size >= 24) ? 6 : 4;
+    RoundRect(mem, 0, 0, size, size, radius, radius);
+
+    // Crisp bold centered text
+    HFONT font = CreateFontW(
+        -MulDiv(size, 56, 100), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    HGDIOBJ old_font = font ? SelectObject(mem, font) : nullptr;
+    SetBkMode(mem, TRANSPARENT);
+    SetTextColor(mem, RGB(255, 255, 255));
+    RECT rc{0, 0, size, size};
+    DrawTextW(mem, code.c_str(), static_cast<int>(code.size()), &rc,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    // Fix alpha channel: GDI leaves alpha = 0 on drawn pixels; set opaque for non-zero pixels.
+    auto* px = static_cast<DWORD*>(bits);
+    const int total = size * size;
+    for (int i = 0; i < total; ++i) {
+        if ((px[i] & 0x00FFFFFF) != 0) {
+            px[i] |= 0xFF000000;
+        }
+    }
+
+    if (old_font) SelectObject(mem, old_font);
+    if (font) DeleteObject(font);
+    SelectObject(mem, old_pen);
+    SelectObject(mem, old_brush);
+    DeleteObject(pen);
+    DeleteObject(brush);
+    SelectObject(mem, old_bmp);
+    DeleteDC(mem);
+
+    HBITMAP mask_bmp = CreateBitmap(size, size, 1, 1, nullptr);
+    ICONINFO ii{};
+    ii.fIcon = TRUE;
+    ii.hbmMask = mask_bmp;
+    ii.hbmColor = color_bmp;
+    HICON result = CreateIconIndirect(&ii);
+
+    DeleteObject(mask_bmp);
+    DeleteObject(color_bmp);
+    ReleaseDC(nullptr, screen);
+    return result;
 }
 
 }  // namespace
@@ -58,23 +164,59 @@ struct Tray::Impl {
     Engine& engine;
     Settings& settings;
     NOTIFYICONDATAW icon{};
+    HICON app_icon{};
+    HICON dynamic_icon{};
     UINT taskbar_created{};
     bool visible{};
+    HKL last_shown_layout{};
+    bool last_shown_enabled{true};
+    bool last_shown_badge{true};
+    std::wstring menu_target_proc;
+    std::wstring menu_last_word;
 
     Impl(HWND owner, HINSTANCE module, Engine& input, Settings& preferences) noexcept
-        : window(owner), instance(module), engine(input), settings(preferences) {}
+        : window(owner), instance(module), engine(input), settings(preferences) {
+        app_icon = LoadIconW(instance, MAKEINTRESOURCEW(kIconId));
+        if (!app_icon) app_icon = LoadIconW(nullptr, IDI_APPLICATION);
+    }
+
+    HICON pick_icon(HKL hkl, bool enabled, bool badge) noexcept {
+        if (dynamic_icon) {
+            DestroyIcon(dynamic_icon);
+            dynamic_icon = nullptr;
+        }
+        if (badge) {
+            const LANGID lang = PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(hkl)));
+            dynamic_icon = create_badge_icon(layout_short_code(hkl), enabled, lang == LANG_RUSSIAN);
+            if (dynamic_icon) return dynamic_icon;
+        }
+        return app_icon;
+    }
+
+    void format_tip(HKL hkl, bool enabled) noexcept {
+        const std::wstring tip = enabled
+                                     ? (L"RuSwitcher — " + layout_short_code(hkl) + L" (активен)")
+                                     : L"RuSwitcher — на паузе";
+        lstrcpynW(icon.szTip, tip.c_str(), static_cast<int>(std::size(icon.szTip)));
+    }
 
     bool add() noexcept {
+        const HKL hkl = engine.active_layout();
+        const bool en = engine.enabled();
+        const bool badge = settings.tray_layout_badge();
+        last_shown_layout = hkl;
+        last_shown_enabled = en;
+        last_shown_badge = badge;
+
         icon = {};
         icon.cbSize = sizeof(icon);
         icon.hWnd = window;
         icon.uID = 1;
         icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         icon.uCallbackMessage = kTrayMessage;
-        icon.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(kIconId));
-        if (!icon.hIcon) icon.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-        lstrcpynW(icon.szTip, engine.enabled() ? L"RuSwitcher — активен" : L"RuSwitcher — на паузе",
-                  static_cast<int>(std::size(icon.szTip)));
+        icon.hIcon = pick_icon(hkl, en, badge);
+        format_tip(hkl, en);
+
         visible = Shell_NotifyIconW(NIM_ADD, &icon) != FALSE;
         if (visible) {
             icon.uVersion = NOTIFYICON_VERSION_4;
@@ -83,16 +225,29 @@ struct Tray::Impl {
         return visible;
     }
 
-    void refresh() noexcept {
+    void update_indicator(bool force = false) noexcept {
         if (!visible) return;
-        icon.uFlags = NIF_TIP;
-        lstrcpynW(icon.szTip, engine.enabled() ? L"RuSwitcher — активен" : L"RuSwitcher — на паузе",
-                  static_cast<int>(std::size(icon.szTip)));
+        const HKL hkl = engine.active_layout();
+        const bool en = engine.enabled();
+        const bool badge = settings.tray_layout_badge();
+        if (!force && hkl == last_shown_layout && en == last_shown_enabled && badge == last_shown_badge) {
+            return;
+        }
+        last_shown_layout = hkl;
+        last_shown_enabled = en;
+        last_shown_badge = badge;
+
+        icon.uFlags = NIF_ICON | NIF_TIP;
+        icon.hIcon = pick_icon(hkl, en, badge);
+        format_tip(hkl, en);
         Shell_NotifyIconW(NIM_MODIFY, &icon);
     }
 
     void show_menu() noexcept {
         engine.remember_foreground();
+        menu_target_proc = engine.last_foreground_process();
+        menu_last_word = engine.last_auto_word();
+
         const HMENU menu = CreatePopupMenu();
         const HMENU scope_menu = CreatePopupMenu();
         const HMENU trigger_menu = CreatePopupMenu();
@@ -100,15 +255,31 @@ struct Tray::Impl {
         const HMENU case_menu = CreatePopupMenu();
         const HMENU first_menu = CreatePopupMenu();
         const HMENU second_menu = CreatePopupMenu();
-        if (!menu || !scope_menu || !trigger_menu || !switch_menu || !case_menu || !first_menu || !second_menu) return;
+        if (!menu || !scope_menu || !trigger_menu || !switch_menu || !case_menu || !first_menu || !second_menu) {
+            return;
+        }
 
-        // Current layout indicator
-        std::wstring indicator = L"⌨  Раскладка: " + current_layout_display_name();
+        const HKL hkl = engine.active_layout();
+        const std::wstring indicator = L"⌨  Раскладка: " + layout_display_name(hkl);
         AppendMenuW(menu, MF_STRING | MF_GRAYED | MF_DISABLED, 0, indicator.c_str());
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
         AppendMenuW(menu, checked(engine.enabled()), kCommandEnabled, L"Включено");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+        // Quick contextual exclusions (AURA / macOS RuSwitcher style!)
+        if (!menu_target_proc.empty() && !is_password_manager(menu_target_proc)) {
+            const bool excluded = settings.is_excluded_app(menu_target_proc);
+            const std::wstring label = L"Не авто-конвертировать в " + menu_target_proc;
+            AppendMenuW(menu, checked(excluded), kCommandExcludeCurrentApp, label.c_str());
+        }
+        if (!menu_last_word.empty() && !settings.is_never_convert(menu_last_word)) {
+            const std::wstring label = L"Добавить «" + menu_last_word + L"» в исключения";
+            AppendMenuW(menu, MF_STRING, kCommandAddLastWordException, label.c_str());
+        }
+        if (!menu_target_proc.empty() || !menu_last_word.empty()) {
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        }
 
         // Scope submenu
         AppendMenuW(scope_menu, checked(settings.conversion_scope() == ConversionScope::Word),
@@ -119,17 +290,17 @@ struct Tray::Impl {
                     kCommandScopeLine, L"Вся строка целиком от начала (Home → End)");
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(scope_menu), L"Область конвертации");
 
-        // Trigger submenu (conversion hotkey)
+        // Trigger submenu
         for (int i = 0; i <= 4; ++i) {
-            auto k = static_cast<TriggerKey>(i);
+            const auto k = static_cast<TriggerKey>(i);
             AppendMenuW(trigger_menu, checked(settings.trigger() == k),
                         kTriggerBase + static_cast<UINT>(i), Settings::trigger_name(k));
         }
-        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(trigger_menu), L"Способ вызова (Конвертация)");
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(trigger_menu), L"Клавиша конвертации");
 
-        // Switch hotkey submenu (instant layout change)
+        // Switch hotkey submenu
         for (int i = 0; i <= 5; ++i) {
-            auto k = static_cast<SwitchKey>(i);
+            const auto k = static_cast<SwitchKey>(i);
             AppendMenuW(switch_menu, checked(settings.switch_hotkey() == k),
                         kSwitchBase + static_cast<UINT>(i), Settings::switch_name(k));
         }
@@ -137,7 +308,7 @@ struct Tray::Impl {
 
         // Case hotkey submenu
         for (int i = 0; i <= 4; ++i) {
-            auto k = static_cast<CaseKey>(i);
+            const auto k = static_cast<CaseKey>(i);
             AppendMenuW(case_menu, checked(settings.case_hotkey() == k),
                         kCaseBase + static_cast<UINT>(i), Settings::case_name(k));
         }
@@ -145,17 +316,27 @@ struct Tray::Impl {
 
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, checked(settings.auto_convert()), kCommandAutoConvert,
-                    L"Авто-конвертация на лету");
+                    L"Авто-конвертация завершённых слов");
+        AppendMenuW(menu, checked(settings.instant_convert()) | (settings.auto_convert() ? 0 : MF_GRAYED),
+                    kCommandInstantConvert, L"Конвертация во время набора (на 3-й букве)");
         AppendMenuW(menu, checked(settings.word_end_enter_tab()), kCommandWordEndEnterTab,
-                    L"Считать границей слова Enter и Tab");
+                    L"Авто-конвертация по Enter и Tab");
         AppendMenuW(menu, checked(settings.per_app_layout()), kCommandPerAppLayout,
                     L"Запоминать раскладку для каждого приложения");
+        AppendMenuW(menu, checked(settings.auto_in_code_editors()), kCommandAutoInCodeEditors,
+                    L"Авто-конвертация в редакторах кода (VS Code, IDE)");
         AppendMenuW(menu, checked(settings.fix_two_caps()), kCommandFixTwoCaps,
                     L"Исправлять две заглавные (ПРивет → Привет)");
         AppendMenuW(menu, checked(settings.fix_numbers()), kCommandFixNumbers,
                     L"Исправлять опечатки в цифрах (1ю8 → 1.8)");
+        AppendMenuW(menu, checked(settings.tray_layout_badge()), kCommandTrayBadge,
+                    L"Показывать индикатор раскладки в трее (EN / РУ)");
         AppendMenuW(menu, checked(settings.sound_on_switch()), kCommandSound,
                     L"Звук при переключении раскладки");
+        AppendMenuW(menu, checked(settings.allow_injected_input()), kCommandAllowInjectedInput,
+                    L"Принимать ввод удалённого управления");
+        AppendMenuW(menu, checked(settings.diagnostic_log()), kCommandDiagnosticLog,
+                    L"Диагностический лог (native.log)");
 
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, kCommandLine, L"Конвертировать текущую строку сейчас");
@@ -190,7 +371,7 @@ struct Tray::Impl {
 
         if (cmd != 0) {
             if (cmd == kCommandLine || cmd == kCommandChangeCase) {
-                Sleep(50);
+                sleep_precise_ms(40);
             }
             command(cmd);
         }
@@ -201,19 +382,48 @@ struct Tray::Impl {
             const bool value = !engine.enabled();
             engine.set_enabled(value);
             settings.set_enabled(value);
-            refresh();
+            update_indicator(true);
+        } else if (id == kCommandExcludeCurrentApp) {
+            if (!menu_target_proc.empty()) settings.toggle_excluded_app(menu_target_proc);
+        } else if (id == kCommandAddLastWordException) {
+            if (!menu_last_word.empty()) settings.add_never_convert(menu_last_word);
         } else if (id >= kTriggerBase && id <= kTriggerBase + 4) {
             settings.set_trigger(static_cast<TriggerKey>(id - kTriggerBase));
+            engine.refresh_hotkeys();
         } else if (id >= kSwitchBase && id <= kSwitchBase + 5) {
             settings.set_switch_hotkey(static_cast<SwitchKey>(id - kSwitchBase));
+            engine.refresh_hotkeys();
         } else if (id >= kCaseBase && id <= kCaseBase + 4) {
             settings.set_case_hotkey(static_cast<CaseKey>(id - kCaseBase));
+            engine.refresh_hotkeys();
         } else if (id == kCommandAutoConvert) {
             settings.set_auto_convert(!settings.auto_convert());
+            engine.refresh_hotkeys();
+        } else if (id == kCommandInstantConvert) {
+            if (settings.auto_convert()) settings.set_instant_convert(!settings.instant_convert());
         } else if (id == kCommandWordEndEnterTab) {
             settings.set_word_end_enter_tab(!settings.word_end_enter_tab());
+            engine.refresh_hotkeys();
         } else if (id == kCommandPerAppLayout) {
             settings.set_per_app_layout(!settings.per_app_layout());
+        } else if (id == kCommandAutoInCodeEditors) {
+            settings.set_auto_in_code_editors(!settings.auto_in_code_editors());
+        } else if (id == kCommandTrayBadge) {
+            settings.set_tray_layout_badge(!settings.tray_layout_badge());
+            update_indicator(true);
+        } else if (id == kCommandDiagnosticLog) {
+            settings.set_diagnostic_log(!settings.diagnostic_log());
+        } else if (id == kCommandAllowInjectedInput) {
+            const bool value = !settings.allow_injected_input();
+            if (value && MessageBoxW(window,
+                    L"Windows не отличает ввод удалённого управления от другого программного ввода.\n\n"
+                    L"Эта настройка разрешает приём программного ввода от доверенных процессов.\n\n"
+                    L"Включить приём программного ввода?",
+                    L"RuSwitcher: программный ввод", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+                return;
+            }
+            settings.set_allow_injected_input(value);
+            engine.refresh_hotkeys();
         } else if (id == kCommandFixTwoCaps) {
             settings.set_fix_two_caps(!settings.fix_two_caps());
         } else if (id == kCommandFixNumbers) {
@@ -234,20 +444,19 @@ struct Tray::Impl {
             settings.set_autostart(!settings.autostart_enabled());
         } else if (id == kCommandSettings) {
             SettingsDialog::show(window, instance, engine, settings);
+            update_indicator(true);
         } else if (id == kCommandAbout) {
             MessageBoxW(nullptr,
-                        L"RuSwitcher для Windows v0.10.0-beta.3\n\n"
-                        L"Единый функционал с флагманской версией macOS 3.5.0b:\n"
-                        L"• Переключение раскладки: по Caps Lock, двойному Ctrl/Shift/Alt или Pause/Break.\n"
-                        L"• Конвертация слова: на лету и по горячей клавише.\n"
-                        L"• Конвейер конца слова: авто-исправление по Space, Enter и Tab.\n"
-                        L"• Две заглавные буквы: «ПРивет» → «Привет».\n"
-                        L"• Опечатки в цифрах: «1ю8» → «1.8», «5б2» → «5,2».\n"
-                        L"• База брендов: 154 термина и AI-сервиса (ChatGPT, Claude, Docker, GitHub...).\n"
-                        L"• Смена регистра: строчные → ПРОПИСНЫЕ → Заглавные.\n"
-                        L"• Полностью автономный нативный Win32 C++ бинарник (~210 КБ).\n\n"
+                        L"RuSwitcher для Windows v1.0.0 (Native x64 C++20)\n\n"
+                        L"Паритет с RuSwitcher macOS 3.5.1 + конвертация на лету (PR #52):\n"
+                        L"• Встроенные офлайн-словари: 30 000 EN + 50 000 RU слов + Windows SpellCheck.\n"
+                        L"• Конвертация на лету (на 3-й букве) без ложных срабатываний и с откатом Undo.\n"
+                        L"• Универсальная работа в браузерах, Telegram, Word, Win11 Notepad, PowerShell/CMD/Terminal.\n"
+                        L"• Буферизация клавиш при замене (holdKeys) и полная защита буфера обмена.\n"
+                        L"• Авто-обучение при откате, исключения слов и приложений, защита паролей и терминалов.\n"
+                        L"• Две заглавные («ПРивет» → «Привет»), цифры («1ю8» → «1.8»), 154 бренда, смена регистра.\n\n"
                         L"Автор macOS-версии: Rashid Sayfutdinov (@rashn | ruswitcher.app)\n"
-                        L"Windows Native Port: @iLuckyStar",
+                        L"Windows Native Edition: @iLuckyStar",
                         L"О программе RuSwitcher", MB_OK | MB_ICONINFORMATION);
         } else if (id == kCommandExit) {
             PostQuitMessage(0);
@@ -268,6 +477,7 @@ struct Tray::Impl {
 
     ~Impl() {
         if (visible) Shell_NotifyIconW(NIM_DELETE, &icon);
+        if (dynamic_icon) DestroyIcon(dynamic_icon);
     }
 };
 
@@ -277,6 +487,8 @@ Tray::Tray(HWND window, HINSTANCE instance, Engine& engine, Settings& settings) 
 }
 Tray::~Tray() { delete impl_; }
 bool Tray::show() noexcept { return impl_->add(); }
+void Tray::update_indicator() noexcept { impl_->update_indicator(); }
+
 bool Tray::handle(UINT message, WPARAM wparam, LPARAM lparam, LRESULT& result) noexcept {
     if (message == impl_->taskbar_created) {
         impl_->visible = false;
