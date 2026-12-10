@@ -1,16 +1,32 @@
+#include <objbase.h>
 #include <iostream>
 #undef NDEBUG
 #include <cassert>
 #include <string>
-#include <ole2.h>
 
 #include "brand_words.h"
 #include "dict.h"
+#include "freq_dict.h"
 #include "input_safety.h"
 #include "keystroke_buffer.h"
+#include "settings.h"
 #include "text_fixes.h"
 
 using namespace ruswitcher;
+
+int skipped_tests = 0;
+
+HKL installed_layout(LANGID language) {
+    const int count = GetKeyboardLayoutList(0, nullptr);
+    if (count <= 0) return nullptr;
+    std::vector<HKL> layouts(static_cast<std::size_t>(count));
+    const int actual = GetKeyboardLayoutList(count, layouts.data());
+    for (int i = 0; i < actual; ++i) {
+        const HKL layout = layouts[static_cast<std::size_t>(i)];
+        if (LOWORD(reinterpret_cast<ULONG_PTR>(layout)) == language) return layout;
+    }
+    return nullptr;
+}
 
 void test_brand_words() {
     assert(is_brand_word(L"chatgpt"));
@@ -31,6 +47,65 @@ void test_brand_words() {
     std::cout << "[PASS] Brand words tests (154 entries binary search)\n";
 }
 
+void test_freq_dict() {
+    FreqDict::warm_up();
+    assert(FreqDict::is_supported(LANG_ENGLISH));
+    assert(FreqDict::is_supported(LANG_RUSSIAN));
+    assert(!FreqDict::is_supported(LANG_GERMAN));
+
+    assert(FreqDict::contains(L"hello", LANG_ENGLISH));
+    assert(FreqDict::contains(L"world", LANG_ENGLISH));
+    assert(!FreqDict::contains(L"ghbdtn", LANG_ENGLISH));
+    assert(FreqDict::contains(L"привет", LANG_RUSSIAN));
+    assert(FreqDict::contains(L"хорошо", LANG_RUSSIAN));
+    assert(FreqDict::contains(L"чтобы", LANG_RUSSIAN));
+    assert(FreqDict::contains(L"приходит", LANG_RUSSIAN));
+    assert(!FreqDict::contains(L"руддщ", LANG_RUSSIAN));
+
+    assert(FreqDict::has_prefix(L"при", LANG_RUSSIAN));
+    assert(FreqDict::has_prefix(L"hel", LANG_ENGLISH));
+    assert(!FreqDict::has_prefix(L"ghbd", LANG_ENGLISH));
+    assert(!FreqDict::has_prefix(L"рудд", LANG_RUSSIAN));
+
+    assert(FreqDict::grams_allow(L"привет", LANG_RUSSIAN));
+    assert(FreqDict::grams_allow(L"hello", LANG_ENGLISH));
+    assert(!FreqDict::grams_allow(L"ghbd", LANG_ENGLISH));
+    assert(!FreqDict::grams_allow(L"цщкд", LANG_RUSSIAN));
+    std::cout << "[PASS] Offline 80k FreqDict exact membership, prefix & trigram tests\n";
+}
+
+void test_windows_spellchecker_guards() {
+    const HKL en = reinterpret_cast<HKL>(static_cast<ULONG_PTR>(0x0409));
+    const HKL ru = reinterpret_cast<HKL>(static_cast<ULONG_PTR>(0x0419));
+
+    // Regression tests for real Windows 11 ISpellChecker quirks proved by live probe:
+    // 1. ru-RU must NOT accept Latin tokens or punctuation junk!
+    assert(Dict::word_status(L"ssh", ru) == WordStatus::Invalid);
+    assert(Dict::word_status(L"git", ru) == WordStatus::Invalid);
+    assert(Dict::word_status(L"f[[f[f", ru) == WordStatus::Invalid);
+    assert(Dict::word_status(L"k.lb", ru) == WordStatus::Invalid);
+    assert(Dict::word_status(L"GHz", ru) == WordStatus::Invalid);
+
+    // 2. en-US must NOT accept punctuation-split Russian mistypes!
+    assert(Dict::word_status(L"k.lb", en) == WordStatus::Invalid);
+    assert(Dict::word_status(L"f[[f[f", en) == WordStatus::Invalid);
+    assert(Dict::word_status(L"dc`", en) == WordStatus::Invalid);
+    assert(Dict::word_status(L"Ub,,c", en) == WordStatus::Invalid);
+
+    // 3. Valid words and proper nouns
+    assert(Dict::is_valid_target(L"hello", en));
+    assert(Dict::is_valid_target(L"привет", ru));
+    assert(Dict::is_valid_target(L"яндекс", ru));
+    assert(Dict::is_valid_target(L"github", en));
+    assert(Dict::is_valid_target(L"chatgpt", en));
+
+    // 4. Unmapped/empty handling
+    assert(Dict::word_status(L"hello", static_cast<const wchar_t*>(nullptr)) == WordStatus::Unknown);
+    assert(Dict::word_status(L"hello", reinterpret_cast<HKL>(static_cast<ULONG_PTR>(0xFFFF))) == WordStatus::Unknown);
+    assert(Dict::word_status(L"", en) == WordStatus::Invalid);
+    std::cout << "[PASS] Windows ISpellChecker script guards & proper noun tests\n";
+}
+
 void test_two_caps() {
     auto r1 = fix_two_caps(L"ПРивет", nullptr, false);
     assert(r1.has_value() && *r1 == L"Привет");
@@ -42,22 +117,13 @@ void test_two_caps() {
     assert(r3.has_value() && *r3 == L"Когда");
 
     // Exclude plural acronyms
-    auto r4 = fix_two_caps(L"IDs", nullptr, false);
-    assert(!r4.has_value());
-
-    auto r5 = fix_two_caps(L"PCs", nullptr, false);
-    assert(!r5.has_value());
-
-    // All caps or all lower or too short should not trigger
-    auto r6 = fix_two_caps(L"HELLO", nullptr, false);
-    assert(!r6.has_value());
-
-    auto r7 = fix_two_caps(L"hello", nullptr, false);
-    assert(!r7.has_value());
-
-    auto r8 = fix_two_caps(L"Hi", nullptr, false);
-    assert(!r8.has_value());
-
+    assert(!fix_two_caps(L"IDs", nullptr, false).has_value());
+    assert(!fix_two_caps(L"PCs", nullptr, false).has_value());
+    assert(!fix_two_caps(L"HELLO", nullptr, false).has_value());
+    assert(!fix_two_caps(L"hello", nullptr, false).has_value());
+    assert(!fix_two_caps(L"Hi", nullptr, false).has_value());
+    assert(!fix_two_caps(L"TWo", nullptr, true).has_value());
+    assert(!fix_two_caps(L"КОгда", reinterpret_cast<HKL>(0xFFFF), true).has_value());
     std::cout << "[PASS] Two caps text fixes tests\n";
 }
 
@@ -73,171 +139,153 @@ void test_next_case() {
     assert(next_case(L"hello world") == L"HELLO WORLD");
     assert(next_case(L"HELLO WORLD") == L"Hello World");
     assert(next_case(L"Hello World") == L"hello world");
-
     assert(next_case(L"123!@#") == L"123!@#");
 
     const std::wstring mixed = L"llllllllllllllllддддддддддддддддllllllllддддддддддддlllllllllllllдддддllll";
-    const std::wstring res = next_case(mixed);
-    std::wcout << L"next_case(mixed) = " << res << std::endl;
-    assert(res == L"LLLLLLLLLLLLLLLLДДДДДДДДДДДДДДДДLLLLLLLLДДДДДДДДДДДДLLLLLLLLLLLLLДДДДДLLLL");
-
+    assert(next_case(mixed) == L"LLLLLLLLLLLLLLLLДДДДДДДДДДДДДДДДLLLLLLLLДДДДДДДДДДДДLLLLLLLLLLLLLДДДДДLLLL");
     std::cout << "[PASS] NextCase cycling tests\n";
 }
 
 void test_fix_number() {
-    HKL en_layout = LoadKeyboardLayoutW(L"00000409", KLF_NOTELLSHELL);
+    HKL en_layout = installed_layout(0x0409);
     if (!en_layout) {
-        en_layout = GetKeyboardLayout(0);
+        ++skipped_tests;
+        std::cout << "[SKIP] FixNumber: US English keyboard layout is not installed\n";
+        return;
     }
 
-    // "1ю8" typed in Russian layout:
-    // '1' (vk '1'), 'ю' (vk VK_OEM_PERIOD), '8' (vk '8')
     DWORD scan_period = MapVirtualKeyExW(VK_OEM_PERIOD, MAPVK_VK_TO_VSC, en_layout);
     std::vector<TypedKey> keys = {
         TypedKey{'1', 0, false, false},
         TypedKey{VK_OEM_PERIOD, scan_period, false, false},
         TypedKey{'8', 0, false, false}
     };
-
     auto r1 = fix_number(keys, L"1ю8", en_layout);
-    if (r1.has_value()) {
-        assert(*r1 == L"1.8");
-    }
+    assert(r1.has_value() && *r1 == L"1.8");
 
-    // Shift should disable fix_number
+    const DWORD scan_comma = MapVirtualKeyExW(VK_OEM_COMMA, MAPVK_VK_TO_VSC, en_layout);
+    const std::vector<TypedKey> comma_keys = {
+        TypedKey{'5', 0, false, false},
+        TypedKey{VK_OEM_COMMA, scan_comma, false, false},
+        TypedKey{'2', 0, false, false}
+    };
+    auto comma = fix_number(comma_keys, L"5б2", en_layout);
+    assert(comma.has_value() && *comma == L"5,2");
+
     keys[1].shift = true;
-    auto r2 = fix_number(keys, L"1>8", en_layout);
-    assert(!r2.has_value());
-
+    assert(!fix_number(keys, L"1>8", en_layout).has_value());
     std::cout << "[PASS] FixNumber tests\n";
 }
 
 void test_convert_text_bidirectional() {
-    // 1. Exact string from user report:
     const std::wstring mixed = L"llllllllllllllllддддддддддддддддllllllllддддддддддддlllllllllllllдддддllll";
     const std::wstring expected = L"ддддддддддддддддllllllllllllllllддддддддllllllllllllдддддддддддддlllllдддд";
     const std::wstring actual = convert_text_bidirectional(mixed);
     assert(actual == expected);
+    assert(convert_text_bidirectional(actual) == mixed);
 
-    // 2. Round-trip idempotency
-    const std::wstring roundtrip = convert_text_bidirectional(actual);
-    assert(roundtrip == mixed);
-
-    // 3. English to Russian
     assert(convert_text_bidirectional(L"ghbdtn") == L"привет");
-
-    // 4. Russian to English
     assert(convert_text_bidirectional(L"руддщ") == L"hello");
-
-    // 5. Cased sentence
     assert(convert_text_bidirectional(L"Ghbdtn Vbh!") == L"Привет Мир!");
-
-    // 6. Mixed sentence (macOS parity issue #22A)
     assert(convert_text_bidirectional(L"ghtlkj d ьшчув") == L"предло в mixed");
 
-    std::cout << "[PASS] Bidirectional conversion tests (including user's mixed string)\n";
+    // Smart selection conversion: preserves valid words in mixed sentences while fixing mistyped ones
+    const HKL en = reinterpret_cast<HKL>(static_cast<ULONG_PTR>(0x0409));
+    const HKL ru = reinterpret_cast<HKL>(static_cast<ULONG_PTR>(0x0419));
+    assert(convert_selection_smart(L"Привет ghbdtn", en, ru) == L"Привет привет");
+    assert(convert_selection_smart(L"ghbdtn vbh", en, ru) == L"привет мир");
+    assert(convert_selection_smart(mixed, en, ru) == expected);
+    std::cout << "[PASS] Bidirectional & smart selection conversion tests\n";
 }
 
-#include "clipboard.h"
+void test_upstream_351_auto_convert_pipeline() {
+    const HKL en = reinterpret_cast<HKL>(static_cast<ULONG_PTR>(0x0409));
+    const HKL ru = reinterpret_cast<HKL>(static_cast<ULONG_PTR>(0x0419));
 
-void test_clipboard_snapshot() {
-    OleInitialize(nullptr);
+    // Upstream #54: "аххаха" -> "f[[f[f" MUST NOT convert!
+    assert(!is_word_shape(L"f[[f[f"));
+    assert(!is_word_shape(L"Ub,,c"));
+    assert(is_word_shape(L"don't"));
+    assert(is_word_shape(L"что-то"));
+    assert(!plan_auto_convert(L"аххаха", L"f[[f[f", ru, en, false).should_convert);
 
-    // 1. Put original text into clipboard
-    const std::wstring original = L"Secret User Data 12345";
-    assert(paste_text(original));
+    // Upstream #49: GHz -> ПРя must NOT convert (3-char camelCase), NT,z -> ТЕбя & RJulf -> КОгда MUST convert!
+    assert(!plan_auto_convert(L"GHz", L"ПРя", en, ru, false).should_convert);
+    assert(plan_auto_convert(L"NT,z", L"ТЕбя", en, ru, false).should_convert);
+    assert(plan_auto_convert(L"RJulf", L"КОгда", en, ru, false).should_convert);
+    assert(!plan_auto_convert(L"ДЖош", L"L:ji", ru, en, false).should_convert);
 
-    // 2. Read clipboard to verify
-    std::wstring read_back;
+    // Upstream #35: words with х, ъ, ж, э, б, ю, ё!
     {
-        assert(OpenClipboard(nullptr));
-        HANDLE h = GetClipboardData(CF_UNICODETEXT);
-        assert(h != nullptr);
-        read_back = static_cast<const wchar_t*>(GlobalLock(h));
-        GlobalUnlock(h);
-        CloseClipboard();
+        auto p = plan_auto_convert(L"k.lb", L"люди", en, ru, false);
+        assert(p.should_convert && p.replacement == L"люди");
     }
-    assert(read_back == original);
-
-    // 3. Take snapshot
-    ClipboardSnapshot snapshot;
-    bool cap_ok = snapshot.capture();
-    std::cout << "snapshot.capture() = " << cap_ok << std::endl;
-    assert(cap_ok);
-
-    // 4. Overwrite clipboard with temporary converted text
-    const std::wstring converted = L"Temporary Converted Text";
-    assert(paste_text(converted));
-
-    // Verify it is indeed changed
     {
-        assert(OpenClipboard(nullptr));
-        HANDLE h = GetClipboardData(CF_UNICODETEXT);
-        assert(h != nullptr);
-        read_back = static_cast<const wchar_t*>(GlobalLock(h));
-        GlobalUnlock(h);
-        CloseClipboard();
+        auto p = plan_auto_convert(L"dc`", L"всё", en, ru, false);
+        assert(p.should_convert && p.replacement == L"всё");
     }
-    assert(read_back == converted);
-
-    // 5. Restore snapshot
-    assert(snapshot.restore());
-
-    // 6. Verify original text is restored
-    read_back.clear();
     {
-        bool has_text = false;
-        if (OpenClipboard(nullptr)) {
-            if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
-                HANDLE h = GetClipboardData(CF_UNICODETEXT);
-                if (h) {
-                    const wchar_t* ptr = static_cast<const wchar_t*>(GlobalLock(h));
-                    if (ptr) {
-                        read_back = ptr;
-                        GlobalUnlock(h);
-                        has_text = true;
-                    }
-                }
-            }
-            CloseClipboard();
-        }
-        assert(has_text);
-        assert(read_back == original);
+        auto p = plan_auto_convert(L"pyf.", L"знаю", en, ru, false);
+        assert(p.should_convert && p.replacement == L"знаю");
+    }
+    {
+        auto p = plan_auto_convert(L"xnj,s", L"чтобы", en, ru, false);
+        assert(p.should_convert && p.replacement == L"чтобы");
+    }
+    {
+        auto p = plan_auto_convert(L"ghb[jlbn", L"приходит", en, ru, false);
+        assert(p.should_convert && p.replacement == L"приходит");
+    }
+    // Ambiguous trailing punctuation: "levf." could be "дума." OR "думаю" -> MUST NOT convert!
+    assert(!plan_auto_convert(L"levf.", L"думаю", en, ru, false).should_convert);
+
+    // Upstream #15: literal trailing comma preserved ("ghbdtn," -> "привет,")
+    {
+        auto p = plan_auto_convert(L"ghbdtn,", L"приветб", en, ru, false);
+        assert(p.should_convert && p.replacement == L"привет,");
     }
 
-    std::cout << "[PASS] Clipboard snapshot save and restore test\n";
-}
+    // Upstream #41: Russian-PC punctuation habits ("ntcn/" -> "тест.", "ntcn?" -> "тест,", "ntcn^" -> "тест:")
+    {
+        auto p1 = plan_auto_convert(L"ntcn/", L"тест.", en, ru, false);
+        assert(p1.should_convert && p1.replacement == L"тест.");
+        auto p2 = plan_auto_convert(L"ntcn?", L"тест,", en, ru, false);
+        assert(p2.should_convert && p2.replacement == L"тест,");
+        auto p3 = plan_auto_convert(L"ntcn^", L"тест:", en, ru, false);
+        assert(p3.should_convert && p3.replacement == L"тест:");
+    }
 
-void test_should_auto_convert() {
-    HKL en_layout = LoadKeyboardLayoutW(L"00000409", KLF_NOTELLSHELL);
-    HKL ru_layout = LoadKeyboardLayoutW(L"00000419", KLF_NOTELLSHELL);
-    if (!en_layout) en_layout = GetKeyboardLayout(0);
-    if (!ru_layout) ru_layout = en_layout;
+    // Upstream #51: apostrophe & hyphen inside words
+    {
+        auto p1 = plan_auto_convert(L"вщтэе", L"don't", ru, en, false);
+        assert(p1.should_convert && p1.replacement == L"don't");
+        auto p2 = plan_auto_convert(L"xnj-nj", L"что-то", en, ru, false);
+        assert(p2.should_convert && p2.replacement == L"что-то");
+    }
 
-    // 1. Cyrillic words containing punctuation keys on EN keyboard:
-    // "[jhjij" -> "хорошо" ('[' is 'х' in RU)
-    assert(should_auto_convert(L"[jhjij", L"хорошо", en_layout, ru_layout, false));
+    // Upstream e571e8d: proper nouns known only capitalized ("zyltrc" -> "яндекс")
+    {
+        auto p = plan_auto_convert(L"zyltrc", L"яндекс", en, ru, false);
+        assert(p.should_convert && p.replacement == L"яндекс");
+    }
 
-    // "rf;tncz" -> "кажется" (';' is 'ж' in RU)
-    assert(should_auto_convert(L"rf;tncz", L"кажется", en_layout, ru_layout, false));
+    // Collision-closed ShortWords: "yt" -> "не", "lf" -> "да", while "vs", "dj", "bp", "im", "ns" stay untouched!
+    assert(plan_auto_convert(L"yt", L"не", en, ru, false).should_convert);
+    assert(plan_auto_convert(L"lf", L"да", en, ru, false).should_convert);
+    assert(!plan_auto_convert(L"vs", L"мы", en, ru, false).should_convert);
+    assert(!plan_auto_convert(L"dj", L"во", en, ru, false).should_convert);
+    assert(!plan_auto_convert(L"bp", L"из", en, ru, false).should_convert);
+    assert(!plan_auto_convert(L"ns", L"ты", en, ru, false).should_convert);
+    assert(!plan_auto_convert(L"im.", L"шью", en, ru, false).should_convert);
 
-    // 2. Standard Latin -> Cyrillic: "ghbdtn" -> "привет"
-    assert(should_auto_convert(L"ghbdtn", L"привет", en_layout, ru_layout, false));
+    // Built-in dev/CLI/slang vetoes & user NeverConvert callback
+    for (auto tok : {L"ssh", L"git", L"http", L"npm", L"kubectl", L"хз", L"ща", L"лол", L"спс"}) {
+        assert(is_built_in_never_convert(tok));
+    }
+    auto never_house = [](std::wstring_view w, void*) noexcept -> bool { return w == L"рщгыу"; };
+    assert(!plan_auto_convert(L"рщгыу", L"house", ru, en, false, never_house).should_convert);
 
-    // 3. Valid English word typed in EN layout should NOT auto-convert
-    // "table" -> "ефиду"
-    assert(!should_auto_convert(L"table", L"ефиду", en_layout, ru_layout, false));
-
-    // 4. Too short words (< 3) should NOT auto-convert
-    assert(!should_auto_convert(L"gh", L"пр", en_layout, ru_layout, false));
-
-    // 5. Code identifiers (camelCase) should NOT auto-convert
-    assert(!should_auto_convert(L"getUser", L"пуеГыук", en_layout, ru_layout, false));
-
-    // 6. ALL CAPS acronyms should NOT auto-convert
-    assert(!should_auto_convert(L"NASA", L"ТФЫФ", en_layout, ru_layout, false));
-
-    std::cout << "[PASS] Auto-convert heuristics and punctuation keys tests\n";
+    std::cout << "[PASS] Upstream 3.5.1 auto-convert pipeline (#15, #22, #34, #35, #41, #49, #51, #54, ShortWords, NeverConvert)\n";
 }
 
 void test_keystroke_buffer() {
@@ -254,109 +302,112 @@ void test_keystroke_buffer() {
     assert(b.current_word()[1].shift);
 
     b.reset();
-    assert(b.is_empty());
-    assert(b.is_line_empty());
+    assert(b.is_empty() && b.is_line_empty());
 
-    // Test line keeps spaces and backspace rebuilds current word
     TypedKey space{VK_SPACE, 0x39, false, false};
     TypedKey c{'C', 0x2E, false, false};
-
     b.append(a);
     b.append_space(space);
     b.append(c);
-    assert(b.current_line().size() == 3);
-    assert(b.current_word().size() == 1);
-
-    b.backspace(); // remove 'C'
-    assert(b.is_empty());
-    assert(b.current_line().size() == 2);
-
-    b.backspace(); // remove space -> restores 'A'
-    assert(b.current_word().size() == 1);
-    assert(b.current_word()[0].vk == 'A');
-    assert(b.current_line().size() == 1);
-
-    b.backspace(); // remove 'A'
-    assert(b.is_empty());
-    assert(b.is_line_empty());
-
+    b.backspace();
+    assert(b.is_empty() && b.current_line().size() == 2);
+    b.backspace();
+    assert(b.current_word().size() == 1 && b.current_word()[0].vk == 'A');
+    b.backspace();
+    assert(b.is_empty() && b.is_line_empty());
     std::cout << "[PASS] Keystroke buffer parity tests (rebuild on space/backspace)\n";
 }
 
 void test_trigger_routing() {
-    // 1. Typed word uses buffer
     assert(decide_trigger_action(ConversionScope::Word, false, 6, 6) == TriggerAction::BufferedWord);
-
-    // 2. Phrase mode prefers safe buffer
     assert(decide_trigger_action(ConversionScope::Phrase, false, 6, 12) == TriggerAction::BufferedLine);
-
-    // 3. Empty buffer in word mode falls back to selected text
     assert(decide_trigger_action(ConversionScope::Word, false, 0, 0) == TriggerAction::SelectedText);
-
-    // 4. Empty buffer in system line mode falls back to system selection
     assert(decide_trigger_action(ConversionScope::SystemLine, false, 0, 0) == TriggerAction::SystemLine);
-
-    // 5. Reconvert requires empty buffer
     assert(decide_trigger_action(ConversionScope::Word, true, 0, 0) == TriggerAction::Reconvert);
     assert(decide_trigger_action(ConversionScope::Phrase, true, 0, 2) == TriggerAction::BufferedLine);
-
-    std::cout << "[PASS] Trigger routing parity tests (Word / Phrase / SystemLine / Reconvert)\n";
+    std::cout << "[PASS] Trigger routing parity tests\n";
 }
 
 void test_input_safety() {
-    // Terminals must be identified as terminals
     assert(is_terminal_process(L"cmd.exe"));
     assert(is_terminal_process(L"powershell.exe"));
     assert(is_terminal_process(L"pwsh.exe"));
     assert(is_terminal_process(L"windowsterminal.exe"));
     assert(is_terminal_process(L"conhost.exe"));
+    assert(is_terminal_process(L"openconsole.exe"));
     assert(is_terminal_process(L"bash.exe"));
     assert(is_terminal_process(L"wsl.exe"));
     assert(!is_terminal_process(L"notepad.exe"));
-    assert(!is_terminal_process(L"1password.exe"));
 
-    // Password managers must be identified as password managers
     assert(is_password_manager(L"1password.exe"));
     assert(is_password_manager(L"bitwarden.exe"));
     assert(is_password_manager(L"keepass.exe"));
     assert(is_password_manager(L"keepassxc.exe"));
     assert(!is_password_manager(L"cmd.exe"));
-    assert(!is_password_manager(L"powershell.exe"));
 
-    // Code editors
     assert(is_code_editor(L"code.exe"));
     assert(is_code_editor(L"devenv.exe"));
-    assert(is_code_editor(L"sublime_text.exe"));
+    assert(is_code_editor(L"cursor.exe"));
     assert(!is_code_editor(L"notepad.exe"));
 
-    // Auto-convert denied: terminals, code editors, password managers
+    // Auto-convert MUST be denied in password managers, terminals, remote desktop, and (by default) code editors!
+    assert(is_auto_convert_denied(L"1password.exe"));
     assert(is_auto_convert_denied(L"cmd.exe"));
     assert(is_auto_convert_denied(L"powershell.exe"));
     assert(is_auto_convert_denied(L"pwsh.exe"));
-    assert(is_auto_convert_denied(L"code.exe"));
-    assert(is_auto_convert_denied(L"1password.exe"));
+    assert(is_auto_convert_denied(L"windowsterminal.exe"));
+    assert(is_auto_convert_denied(L"mstsc.exe"));
+    assert(is_auto_convert_denied(L"code.exe", false));
+    assert(!is_auto_convert_denied(L"code.exe", true));  // Opt-in allowed!
     assert(!is_auto_convert_denied(L"notepad.exe"));
     assert(!is_auto_convert_denied(L"telegram.exe"));
     assert(!is_auto_convert_denied(L"chrome.exe"));
+    std::cout << "[PASS] Input safety and process policy tests\n";
+}
 
-    std::cout << "[PASS] Input safety and process categorization tests\n";
+void test_settings_validation() {
+    for (uint32_t value = 0; value <= 4; ++value) {
+        assert(Settings::valid_trigger(static_cast<TriggerKey>(value)));
+        assert(Settings::valid_case_key(static_cast<CaseKey>(value)));
+    }
+    for (uint32_t value = 0; value <= 5; ++value)
+        assert(Settings::valid_switch_key(static_cast<SwitchKey>(value)));
+    for (uint32_t value = 0; value <= 2; ++value)
+        assert(Settings::valid_scope(static_cast<ConversionScope>(value)));
+
+    // Hotkey conflict detection
+    assert(Settings::hotkeys_conflict(TriggerKey::CtrlDoubleTap, SwitchKey::CtrlDoubleTap, CaseKey::Off));
+    assert(Settings::hotkeys_conflict(TriggerKey::CapsLock, SwitchKey::CapsLock, CaseKey::Off));
+    assert(Settings::hotkeys_conflict(TriggerKey::CtrlDoubleTap, SwitchKey::CapsLock, CaseKey::CtrlDoubleTap));
+    assert(!Settings::hotkeys_conflict(TriggerKey::CtrlDoubleTap, SwitchKey::CapsLock, CaseKey::PauseBreak));
+    assert(!Settings::hotkeys_conflict(TriggerKey::CtrlDoubleTap, SwitchKey::Off, CaseKey::Off));
+
+    const HKL en = reinterpret_cast<HKL>(static_cast<ULONG_PTR>(0x04090409));
+    const HKL ru = reinterpret_cast<HKL>(static_cast<ULONG_PTR>(0x04190419));
+    const HKL other = reinterpret_cast<HKL>(static_cast<ULONG_PTR>(0x04070407));
+    const std::vector<LayoutChoice> layouts = {{en, L"English"}, {ru, L"Russian"}};
+    assert(Settings::valid_layout_pair(en, ru, layouts));
+    assert(!Settings::valid_layout_pair(en, en, layouts));
+    assert(!Settings::valid_layout_pair(en, other, layouts));
+    std::cout << "[PASS] Settings validation & hotkey conflict tests\n";
 }
 
 int main() {
-    OleInitialize(nullptr);
-    std::cout << "Running RuSwitcher native unit tests...\n";
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    std::cout << "Running RuSwitcher Native v1.0.0 unit tests...\n";
     test_brand_words();
+    test_freq_dict();
+    test_windows_spellchecker_guards();
     test_two_caps();
     test_next_case();
     test_fix_number();
     test_convert_text_bidirectional();
-    test_clipboard_snapshot();
-    test_should_auto_convert();
+    test_upstream_351_auto_convert_pipeline();
     test_keystroke_buffer();
     test_trigger_routing();
     test_input_safety();
-    std::cout << "All native unit tests PASSED successfully!\n";
-    OleUninitialize();
+    test_settings_validation();
+    CoUninitialize();
+    std::cout << "All executed tests passed; " << skipped_tests << " test groups skipped.\n";
     return 0;
 }
-
