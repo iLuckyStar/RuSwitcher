@@ -61,12 +61,15 @@ constexpr std::wstring_view kCodeEditors[] = {
     L"code - insiders.exe",
     L"vscodium.exe",
     L"codium.exe",
+    L"kilo.exe",
     L"devenv.exe",
     L"sublime_text.exe",
     L"notepad++.exe",
     L"cursor.exe",
     L"windsurf.exe",
     L"zed.exe",
+    L"fleet.exe",
+    L"lapce.exe",
     L"antigravity.exe",
     L"idea64.exe",
     L"pycharm64.exe",
@@ -92,14 +95,18 @@ constexpr std::wstring_view kRemoteDesktopProcesses[] = {
 
 constexpr std::wstring_view kBrowserProcesses[] = {
     L"chrome.exe",
+    L"chromium.exe",
     L"msedge.exe",
     L"firefox.exe",
+    L"librewolf.exe",
+    L"floorp.exe",
     L"brave.exe",
     L"opera.exe",
     L"vivaldi.exe",
     L"yandex.exe",
     L"arc.exe",
     L"zen.exe",
+    L"aside.exe",
     L"waterfox.exe",
     L"thorium.exe"
 };
@@ -414,6 +421,229 @@ bool is_auto_convert_denied(std::wstring_view process_name, bool allow_in_code_e
 
 bool is_denied_process(std::wstring_view process_name) noexcept {
     return is_password_manager(process_name);
+}
+
+bool is_copied_whole_line(std::wstring_view text) noexcept {
+    if (text.empty() || text.back() != L'\n') return false;
+    std::size_t end = text.size() - 1;
+    if (end > 0 && text[end - 1] == L'\r') --end;
+    return text.find_first_of(L"\r\n") == end;
+}
+
+namespace {
+
+IUIAutomation2* main_thread_uia() noexcept {
+    thread_local Microsoft::WRL::ComPtr<IUIAutomation2> uia;
+    thread_local bool attempted = false;
+    if (!attempted) {
+        attempted = true;
+        if (SUCCEEDED(CoCreateInstance(CLSID_CUIAutomation8, nullptr, CLSCTX_INPROC_SERVER,
+                                       IID_PPV_ARGS(&uia))) && uia) {
+            uia->put_ConnectionTimeout(80);
+            uia->put_TransactionTimeout(80);
+        } else {
+            uia.Reset();
+        }
+    }
+    return uia.Get();
+}
+
+bool is_inside_web_document(IUIAutomation2* uia, IUIAutomationElement* start) noexcept {
+    if (!uia || !start) return true;  // Fail closed for forward-Delete safety!
+    Microsoft::WRL::ComPtr<IUIAutomationTreeWalker> walker;
+    if (FAILED(uia->get_ControlViewWalker(&walker)) || !walker) return true;
+
+    Microsoft::WRL::ComPtr<IUIAutomationElement> cur = start;
+    for (int depth = 0; depth < 32 && cur; ++depth) {
+        CONTROLTYPEID ct = 0;
+        if (FAILED(cur->get_CurrentControlType(&ct))) return true;
+        if (ct == UIA_DocumentControlTypeId) return true;
+        if (ct == UIA_WindowControlTypeId) return false;
+        Microsoft::WRL::ComPtr<IUIAutomationElement> parent;
+        if (FAILED(walker->GetParentElement(cur.Get(), &parent)) || !parent) break;
+        cur = std::move(parent);
+    }
+    return true;
+}
+
+}  // namespace
+
+bool is_focused_xterm_terminal(HWND foreground) noexcept {
+    if (!foreground || !IsWindow(foreground)) return false;
+    if (is_terminal_window(foreground)) return true;
+
+    IUIAutomation2* uia = main_thread_uia();
+    if (!uia) return false;
+    Microsoft::WRL::ComPtr<IUIAutomationElement> el;
+    if (FAILED(uia->GetFocusedElement(&el)) || !el) return false;
+
+    BSTR cls = nullptr;
+    bool is_xterm = false;
+    if (SUCCEEDED(el->get_CurrentClassName(&cls)) && cls) {
+        is_xterm = (wcsstr(cls, L"xterm-helper-textarea") != nullptr) ||
+                   (wcsstr(cls, L"xterm") != nullptr && wcsstr(cls, L"textarea") != nullptr);
+        SysFreeString(cls);
+    }
+    return is_xterm;
+}
+
+UiaSelectionState probe_uia_selection_state() noexcept {
+    IUIAutomation2* uia = main_thread_uia();
+    if (!uia) return UiaSelectionState::Unknown;
+
+    Microsoft::WRL::ComPtr<IUIAutomationElement> el;
+    if (FAILED(uia->GetFocusedElement(&el)) || !el) return UiaSelectionState::Unknown;
+
+    // Google Docs / Canvas editors use a 0-char hidden proxy input while real selection lives in canvas;
+    // if ValuePattern reports empty string, treat as Unknown so Ctrl+C fallback still works there (#3.5.1b).
+    Microsoft::WRL::ComPtr<IUnknown> val_unk;
+    if (SUCCEEDED(el->GetCurrentPattern(UIA_ValuePatternId, &val_unk)) && val_unk) {
+        Microsoft::WRL::ComPtr<IUIAutomationValuePattern> vp;
+        if (SUCCEEDED(val_unk.As(&vp)) && vp) {
+            BSTR val = nullptr;
+            if (SUCCEEDED(vp->get_CurrentValue(&val))) {
+                const UINT vlen = val ? SysStringLen(val) : 0;
+                if (val) SysFreeString(val);
+                if (vlen == 0) return UiaSelectionState::Unknown;
+            }
+        }
+    }
+
+    Microsoft::WRL::ComPtr<IUnknown> pat_unk;
+    if (FAILED(el->GetCurrentPattern(UIA_TextPatternId, &pat_unk)) || !pat_unk) {
+        return UiaSelectionState::Unknown;
+    }
+    Microsoft::WRL::ComPtr<IUIAutomationTextPattern> tp;
+    if (FAILED(pat_unk.As(&tp)) || !tp) return UiaSelectionState::Unknown;
+
+    Microsoft::WRL::ComPtr<IUIAutomationTextRangeArray> arr;
+    if (FAILED(tp->GetSelection(&arr)) || !arr) return UiaSelectionState::Unknown;
+
+    int count = 0;
+    if (FAILED(arr->get_Length(&count))) return UiaSelectionState::Unknown;
+    if (count == 0) return UiaSelectionState::Empty;
+
+    for (int i = 0; i < count; ++i) {
+        Microsoft::WRL::ComPtr<IUIAutomationTextRange> range;
+        if (SUCCEEDED(arr->GetElement(i, &range)) && range) {
+            BSTR txt = nullptr;
+            if (SUCCEEDED(range->GetText(4, &txt)) && txt) {
+                const bool non_empty = SysStringLen(txt) > 0;
+                SysFreeString(txt);
+                if (non_empty) return UiaSelectionState::HasSelection;
+            }
+        }
+    }
+    return UiaSelectionState::Empty;
+}
+
+bool probe_focused_field_empty() noexcept {
+    IUIAutomation2* uia = main_thread_uia();
+    if (!uia) return false;
+    Microsoft::WRL::ComPtr<IUIAutomationElement> el;
+    if (FAILED(uia->GetFocusedElement(&el)) || !el) return false;
+
+    BOOL is_pwd = FALSE;
+    if (SUCCEEDED(el->get_CurrentIsPassword(&is_pwd)) && is_pwd) return false;
+
+    Microsoft::WRL::ComPtr<IUnknown> pat_unk;
+    if (SUCCEEDED(el->GetCurrentPattern(UIA_TextPatternId, &pat_unk)) && pat_unk) {
+        Microsoft::WRL::ComPtr<IUIAutomationTextPattern> tp;
+        Microsoft::WRL::ComPtr<IUIAutomationTextRange> doc;
+        if (SUCCEEDED(pat_unk.As(&tp)) && tp && SUCCEEDED(tp->get_DocumentRange(&doc)) && doc) {
+            BSTR txt = nullptr;
+            if (SUCCEEDED(doc->GetText(2, &txt))) {
+                const UINT len = txt ? SysStringLen(txt) : 0;
+                const bool empty = (len == 0) || (len == 1 && txt[0] == 0xFFFC);
+                if (txt) SysFreeString(txt);
+                return empty;
+            }
+        }
+    }
+
+    Microsoft::WRL::ComPtr<IUnknown> val_unk;
+    if (SUCCEEDED(el->GetCurrentPattern(UIA_ValuePatternId, &val_unk)) && val_unk) {
+        Microsoft::WRL::ComPtr<IUIAutomationValuePattern> vp;
+        if (SUCCEEDED(val_unk.As(&vp)) && vp) {
+            BSTR txt = nullptr;
+            if (SUCCEEDED(vp->get_CurrentValue(&txt))) {
+                const bool empty = (!txt || SysStringLen(txt) == 0);
+                if (txt) SysFreeString(txt);
+                return empty;
+            }
+        }
+    }
+    return false;
+}
+
+BrowserAutocompleteHint probe_browser_autocomplete(HWND foreground,
+                                                   std::wstring_view expected_before_caret) noexcept {
+    BrowserAutocompleteHint hint{};
+    if (!foreground || expected_before_caret.empty()) return hint;
+    const auto proc = get_window_process_name(foreground);
+    if (!is_browser_process(proc)) return hint;
+
+    IUIAutomation2* uia = main_thread_uia();
+    if (!uia) return hint;
+    Microsoft::WRL::ComPtr<IUIAutomationElement> el;
+    if (FAILED(uia->GetFocusedElement(&el)) || !el) return hint;
+
+    CONTROLTYPEID ct = 0;
+    el->get_CurrentControlType(&ct);
+
+    Microsoft::WRL::ComPtr<IUnknown> pat_unk;
+    if (FAILED(el->GetCurrentPattern(UIA_TextPatternId, &pat_unk)) || !pat_unk) return hint;
+    Microsoft::WRL::ComPtr<IUIAutomationTextPattern> tp;
+    if (FAILED(pat_unk.As(&tp)) || !tp) return hint;
+
+    Microsoft::WRL::ComPtr<IUIAutomationTextRangeArray> arr;
+    if (FAILED(tp->GetSelection(&arr)) || !arr) return hint;
+    int count = 0;
+    if (FAILED(arr->get_Length(&count)) || count != 1) return hint;
+
+    Microsoft::WRL::ComPtr<IUIAutomationTextRange> sel;
+    if (FAILED(arr->GetElement(0, &sel)) || !sel) return hint;
+
+    BSTR sel_bstr = nullptr;
+    UINT sel_len = 0;
+    if (SUCCEEDED(sel->GetText(64, &sel_bstr)) && sel_bstr) {
+        sel_len = SysStringLen(sel_bstr);
+        SysFreeString(sel_bstr);
+    }
+
+    // Case 1: Active highlighted autocomplete suffix right after our typed letters!
+    if (sel_len > 0) {
+        Microsoft::WRL::ComPtr<IUIAutomationTextRange> before;
+        if (SUCCEEDED(sel->Clone(&before)) && before) {
+            before->MoveEndpointByRange(TextPatternRangeEndpoint_End, sel.Get(), TextPatternRangeEndpoint_Start);
+            int moved = 0;
+            before->MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character,
+                                       -static_cast<int>(expected_before_caret.size()), &moved);
+            BSTR bef_bstr = nullptr;
+            if (SUCCEEDED(before->GetText(static_cast<int>(expected_before_caret.size()) + 4, &bef_bstr)) && bef_bstr) {
+                const std::wstring_view got(bef_bstr, SysStringLen(bef_bstr));
+                if (got == expected_before_caret) {
+                    hint.send_forward_delete = true;
+                }
+                SysFreeString(bef_bstr);
+            }
+        }
+        return hint;
+    }
+
+    // Case 2 (#47): Caret at very end of browser toolbar Edit box (omnibox outside web page):
+    // send VK_DELETE forward first to dismiss any async omnibox suggestion that arrived after our UIA read!
+    if (ct == UIA_EditControlTypeId && !is_inside_web_document(uia, el.Get())) {
+        Microsoft::WRL::ComPtr<IUIAutomationTextRange> doc;
+        if (SUCCEEDED(tp->get_DocumentRange(&doc)) && doc) {
+            int cmp = -1;
+            if (SUCCEEDED(sel->CompareEndpoints(TextPatternRangeEndpoint_End, doc.Get(),
+                                                TextPatternRangeEndpoint_End, &cmp)) && cmp == 0) {
+                hint.send_forward_delete = true;
+            }
+        }
+    }
+    return hint;
 }
 
 InputTarget capture_input_target() noexcept {

@@ -50,6 +50,23 @@ bool is_fullscreen_game(HWND foreground) noexcept;
 bool is_auto_convert_denied(std::wstring_view process_name, bool allow_in_code_editors = false) noexcept;
 bool is_denied_process(std::wstring_view process_name) noexcept;
 
+// VS Code / VSCodium / JetBrains / Sublime copy the entire current line (ending in \n or \r\n)
+// when Ctrl+C is pressed without a selection. Detect and reject single-line auto-copies.
+bool is_copied_whole_line(std::wstring_view text) noexcept;
+
+// Fast timeout-bounded UIA helpers (called on main thread only when an action/conversion fires):
+enum class UiaSelectionState { Unknown, Empty, HasSelection };
+
+bool is_focused_xterm_terminal(HWND foreground) noexcept;
+UiaSelectionState probe_uia_selection_state() noexcept;
+bool probe_focused_field_empty() noexcept;
+
+struct BrowserAutocompleteHint {
+    bool send_forward_delete{false};
+};
+BrowserAutocompleteHint probe_browser_autocomplete(HWND foreground,
+                                                   std::wstring_view expected_before_caret) noexcept;
+
 std::wstring get_window_process_name(HWND window) noexcept;
 
 }  // namespace ruswitcher

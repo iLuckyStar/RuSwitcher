@@ -1,5 +1,6 @@
 #include "tray.h"
 
+#include "diagnostics.h"
 #include "engine.h"
 #include "input_safety.h"
 #include "settings.h"
@@ -38,6 +39,8 @@ constexpr UINT kCommandTrayBadge = 120;
 constexpr UINT kCommandExcludeCurrentApp = 121;
 constexpr UINT kCommandAddLastWordException = 122;
 constexpr UINT kCommandDiagnosticLog = 123;
+constexpr UINT kCommandClearSessionExceptions = 124;
+constexpr UINT kCommandOpenDiagnosticLog = 125;
 
 constexpr UINT kTriggerBase = 200;       // 200..204
 constexpr UINT kSwitchBase = 210;        // 210..215
@@ -71,95 +74,128 @@ std::wstring layout_display_name(HKL hkl) {
     return L"Активная";
 }
 
-// Create a crisp, DPI-aware rounded language badge icon (EN = blue, РУ = crimson, Paused = grey).
-HICON create_badge_icon(const std::wstring& code, bool enabled, bool is_russian) noexcept {
-    // Render at least 32x32 so Windows 11 high-DPI taskbars never blur a 16x16 bitmap.
-    const int sys_size = GetSystemMetrics(SM_CXSMICON);
-    const int size = (sys_size >= 32 && sys_size <= 128) ? sys_size : 32;
+int tray_icon_pixel_size() noexcept {
+    UINT dpi = 0;
+    if (HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr)) {
+        dpi = GetDpiForWindow(taskbar);
+    }
+    if (!dpi) dpi = GetDpiForSystem();
+    const int sys_size = dpi ? GetSystemMetricsForDpi(SM_CXSMICON, dpi) : GetSystemMetrics(SM_CXSMICON);
+    return (sys_size >= 16 && sys_size <= 128) ? (sys_size < 24 ? 32 : sys_size) : 32;
+}
 
-    BITMAPV5HEADER bi{};
-    bi.bV5Size = sizeof(bi);
-    bi.bV5Width = size;
-    bi.bV5Height = -size;
-    bi.bV5Planes = 1;
-    bi.bV5BitCount = 32;
-    bi.bV5Compression = BI_BITFIELDS;
-    bi.bV5RedMask = 0x00FF0000;
-    bi.bV5GreenMask = 0x0000FF00;
-    bi.bV5BlueMask = 0x000000FF;
-    bi.bV5AlphaMask = 0xFF000000;
+// Create a crisp, 4x supersampled DPI-aware rounded language badge icon (EN = blue, РУ = crimson, Paused = grey).
+HICON create_badge_icon(const std::wstring& code, bool enabled, bool is_russian) noexcept {
+    const int size = tray_icon_pixel_size();
+    constexpr int kScale = 4;
+    const int big = size * kScale;
 
     HDC screen = GetDC(nullptr);
     if (!screen) return nullptr;
 
-    void* bits = nullptr;
-    HBITMAP color_bmp = CreateDIBSection(screen, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!color_bmp || !bits) {
+    // 1. Render text onto 4x supersampled canvas for ultra-smooth glyphs and rounded corners
+    BITMAPINFO big_bi{};
+    big_bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    big_bi.bmiHeader.biWidth = big;
+    big_bi.bmiHeader.biHeight = -big;
+    big_bi.bmiHeader.biPlanes = 1;
+    big_bi.bmiHeader.biBitCount = 32;
+    big_bi.bmiHeader.biCompression = BI_RGB;
+
+    void* big_bits = nullptr;
+    HDC big_dc = CreateCompatibleDC(screen);
+    HBITMAP big_bmp = CreateDIBSection(big_dc, &big_bi, DIB_RGB_COLORS, &big_bits, nullptr, 0);
+    if (!big_bmp || !big_bits) {
+        if (big_bmp) DeleteObject(big_bmp);
+        if (big_dc) DeleteDC(big_dc);
         ReleaseDC(nullptr, screen);
         return nullptr;
     }
 
-    HDC mem = CreateCompatibleDC(screen);
-    HGDIOBJ old_bmp = SelectObject(mem, color_bmp);
-
-    // Fill transparent background
-    ZeroMemory(bits, static_cast<std::size_t>(size) * static_cast<std::size_t>(size) * 4);
-
-    // Rounded background tile
+    HGDIOBJ old_big = SelectObject(big_dc, big_bmp);
     const COLORREF bg = !enabled ? RGB(105, 105, 112)
-                                 : (is_russian ? RGB(186, 44, 58) : RGB(28, 108, 212));
+                                 : (is_russian ? RGB(192, 42, 56) : RGB(24, 104, 212));
+    RECT big_rc{0, 0, big, big};
     HBRUSH brush = CreateSolidBrush(bg);
-    HPEN pen = CreatePen(PS_SOLID, 1, bg);
-    HGDIOBJ old_brush = SelectObject(mem, brush);
-    HGDIOBJ old_pen = SelectObject(mem, pen);
-    const int radius = (size >= 24) ? 6 : 4;
-    RoundRect(mem, 0, 0, size, size, radius, radius);
+    FillRect(big_dc, &big_rc, brush);
+    DeleteObject(brush);
 
-    // Crisp bold centered text
     HFONT font = CreateFontW(
-        -MulDiv(size, 56, 100), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        -MulDiv(big, 58, 100), 0, 0, 0, FW_HEAVY, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    HGDIOBJ old_font = font ? SelectObject(mem, font) : nullptr;
-    SetBkMode(mem, TRANSPARENT);
-    SetTextColor(mem, RGB(255, 255, 255));
-    RECT rc{0, 0, size, size};
-    DrawTextW(mem, code.c_str(), static_cast<int>(code.size()), &rc,
+    HGDIOBJ old_font = font ? SelectObject(big_dc, font) : nullptr;
+    SetBkMode(big_dc, TRANSPARENT);
+    SetTextColor(big_dc, RGB(255, 255, 255));
+    DrawTextW(big_dc, code.c_str(), static_cast<int>(code.size()), &big_rc,
               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-    // Flush batched GDI commands BEFORE reading DIB pixels!
     GdiFlush();
 
-    // Set opaque alpha for every drawn pixel while preserving transparent corners.
-    auto* px = static_cast<DWORD*>(bits);
-    const int total = size * size;
-    for (int i = 0; i < total; ++i) {
-        if ((px[i] & 0x00FFFFFF) != 0) {
-            px[i] |= 0xFF000000;
+    // 2. Downsample 4x -> 1x with analytical rounded-rectangle alpha anti-aliasing
+    BITMAPV5HEADER out_bi{};
+    out_bi.bV5Size = sizeof(out_bi);
+    out_bi.bV5Width = size;
+    out_bi.bV5Height = -size;
+    out_bi.bV5Planes = 1;
+    out_bi.bV5BitCount = 32;
+    out_bi.bV5Compression = BI_BITFIELDS;
+    out_bi.bV5RedMask = 0x00FF0000;
+    out_bi.bV5GreenMask = 0x0000FF00;
+    out_bi.bV5BlueMask = 0x000000FF;
+    out_bi.bV5AlphaMask = 0xFF000000;
+
+    void* out_bits = nullptr;
+    HBITMAP color_bmp = CreateDIBSection(screen, reinterpret_cast<BITMAPINFO*>(&out_bi),
+                                         DIB_RGB_COLORS, &out_bits, nullptr, 0);
+    HICON result = nullptr;
+    if (color_bmp && out_bits) {
+        const auto* src_px = static_cast<const DWORD*>(big_bits);
+        auto* dst_px = static_cast<DWORD*>(out_bits);
+        const double radius = big * 0.18;
+        auto inside_rounded = [big, radius](double x, double y) noexcept -> unsigned {
+            const double cx = (x < radius) ? radius : ((x > big - radius) ? (big - radius) : x);
+            const double cy = (y < radius) ? radius : ((y > big - radius) ? (big - radius) : y);
+            return ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= radius * radius) ? 1u : 0u;
+        };
+
+        constexpr unsigned kSamples = kScale * kScale;
+        for (int y = 0; y < size; ++y) {
+            for (int x = 0; x < size; ++x) {
+                unsigned rs = 0, gs = 0, bs = 0, cov = 0;
+                for (int sy = 0; sy < kScale; ++sy) {
+                    for (int sx = 0; sx < kScale; ++sx) {
+                        const int X = x * kScale + sx;
+                        const int Y = y * kScale + sy;
+                        const DWORD p = src_px[Y * big + X];
+                        rs += (p >> 16) & 0xFFu;
+                        gs += (p >> 8) & 0xFFu;
+                        bs += p & 0xFFu;
+                        cov += inside_rounded(X + 0.5, Y + 0.5);
+                    }
+                }
+                const unsigned alpha = (cov * 255u) / kSamples;
+                dst_px[y * size + x] = (alpha << 24) | ((rs / kSamples) << 16) |
+                                       ((gs / kSamples) << 8) | (bs / kSamples);
+            }
         }
+
+        const int mask_stride = ((size + 15) / 16) * 2;
+        std::vector<BYTE> mask_zeros(static_cast<std::size_t>(mask_stride) * static_cast<std::size_t>(size), 0);
+        HBITMAP mask_bmp = CreateBitmap(size, size, 1, 1, mask_zeros.data());
+        ICONINFO ii{};
+        ii.fIcon = TRUE;
+        ii.hbmMask = mask_bmp;
+        ii.hbmColor = color_bmp;
+        result = CreateIconIndirect(&ii);
+        if (mask_bmp) DeleteObject(mask_bmp);
     }
 
-    if (old_font) SelectObject(mem, old_font);
+    if (color_bmp) DeleteObject(color_bmp);
+    if (old_font) SelectObject(big_dc, old_font);
     if (font) DeleteObject(font);
-    SelectObject(mem, old_pen);
-    SelectObject(mem, old_brush);
-    DeleteObject(pen);
-    DeleteObject(brush);
-    SelectObject(mem, old_bmp);
-    DeleteDC(mem);
-
-    // Explicitly zero-initialized 1-bpp AND mask so no pixel is spuriously masked out.
-    const int mask_stride = ((size + 15) / 16) * 2;
-    std::vector<BYTE> mask_zeros(static_cast<std::size_t>(mask_stride) * static_cast<std::size_t>(size), 0);
-    HBITMAP mask_bmp = CreateBitmap(size, size, 1, 1, mask_zeros.data());
-    ICONINFO ii{};
-    ii.fIcon = TRUE;
-    ii.hbmMask = mask_bmp;
-    ii.hbmColor = color_bmp;
-    HICON result = CreateIconIndirect(&ii);
-
-    DeleteObject(mask_bmp);
-    DeleteObject(color_bmp);
+    SelectObject(big_dc, old_big);
+    DeleteObject(big_bmp);
+    DeleteDC(big_dc);
     ReleaseDC(nullptr, screen);
     return result;
 }
@@ -298,7 +334,12 @@ struct Tray::Impl {
             const std::wstring label = L"Добавить «" + menu_last_word + L"» в исключения";
             AppendMenuW(menu, MF_STRING, kCommandAddLastWordException, label.c_str());
         }
-        if (!menu_target_proc.empty() || !menu_last_word.empty()) {
+        const std::size_t learned_count = engine.session_exceptions_count();
+        if (learned_count > 0) {
+            const std::wstring label = L"Сбросить выученные за сессию слова (" + std::to_wstring(learned_count) + L")";
+            AppendMenuW(menu, MF_STRING, kCommandClearSessionExceptions, label.c_str());
+        }
+        if (!menu_target_proc.empty() || !menu_last_word.empty() || learned_count > 0) {
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         }
 
@@ -358,6 +399,9 @@ struct Tray::Impl {
                     L"Принимать ввод удалённого управления");
         AppendMenuW(menu, checked(settings.diagnostic_log()), kCommandDiagnosticLog,
                     L"Диагностический лог (native.log)");
+        if (settings.diagnostic_log()) {
+            AppendMenuW(menu, MF_STRING, kCommandOpenDiagnosticLog, L"Открыть файл лога (native.log)...");
+        }
 
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, kCommandLine, L"Конвертировать текущую строку сейчас");
@@ -409,6 +453,13 @@ struct Tray::Impl {
             if (!menu_target_proc.empty()) settings.toggle_excluded_app(menu_target_proc);
         } else if (id == kCommandAddLastWordException) {
             if (!menu_last_word.empty()) settings.add_never_convert(menu_last_word);
+        } else if (id == kCommandClearSessionExceptions) {
+            engine.clear_session_exceptions();
+        } else if (id == kCommandOpenDiagnosticLog) {
+            const std::wstring log_path = diagnostics_log_path();
+            if (!log_path.empty()) {
+                ShellExecuteW(nullptr, L"open", log_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
         } else if (id >= kTriggerBase && id <= kTriggerBase + 4) {
             settings.set_trigger(static_cast<TriggerKey>(id - kTriggerBase));
             engine.refresh_hotkeys();
@@ -469,14 +520,14 @@ struct Tray::Impl {
             update_indicator(true);
         } else if (id == kCommandAbout) {
             MessageBoxW(nullptr,
-                        L"RuSwitcher для Windows v1.0.1 (Native x64 C++20)\n\n"
-                        L"Паритет с RuSwitcher macOS 3.5.1 + конвертация на лету (PR #52):\n"
-                        L"• Встроенные офлайн-словари: 30 000 EN + 50 000 RU слов + Windows SpellCheck.\n"
-                        L"• Конвертация на лету (на 3-й букве) без ложных срабатываний и с откатом Undo.\n"
-                        L"• Универсальная работа в браузерах, Telegram, Word, Win11 Notepad, PowerShell/CMD/Terminal.\n"
-                        L"• Буферизация клавиш при замене (holdKeys) и полная защита буфера обмена.\n"
-                        L"• Авто-обучение при откате, исключения слов и приложений, защита паролей и терминалов.\n"
-                        L"• Две заглавные («ПРивет» → «Привет»), цифры («1ю8» → «1.8»), 154 бренда, смена регистра.\n\n"
+                        L"RuSwitcher для Windows v1.1.0 (Native x64 C++20)\n\n"
+                        L"Паритет с RuSwitcher macOS 3.5.1 + конвертация на лету (PR #52) + защита AURA:\n"
+                        L"• Офлайн-словари 30 000 EN + 50 000 RU + 200 000+ слов Windows SpellCheck.\n"
+                        L"• Конвертация на лету без ложных срабатываний («вуз», «dto», «ctrl», «nft», «tldr»).\n"
+                        L"• Режим hands-off при правке текста, защита адресной строки Chrome/Edge (#47).\n"
+                        L"• Защита IDE и встроенных терминалов xterm.js от ложного копирования строки.\n"
+                        L"• Невидимая работа с буфером обмена (без засорения истории Win+V, #44).\n"
+                        L"• Слэш-команды («.сщьзфсе» → «/compact»), хвост фразы («z yt vjue» → «я не могу»).\n\n"
                         L"Автор macOS-версии: Rashid Sayfutdinov (@rashn | ruswitcher.app)\n"
                         L"Windows Native Edition: @iLuckyStar",
                         L"О программе RuSwitcher", MB_OK | MB_ICONINFORMATION);

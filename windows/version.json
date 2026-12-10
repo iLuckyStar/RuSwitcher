@@ -1,6 +1,6 @@
 {
-  "sha256": "4d16075a232ca34b310c3a8bc663ff87857cfb41a326c65c81248c2d3c82754c",
-  "url": "https://github.com/iLuckyStar/RuSwitcher/releases/tag/win-v1.0.1",
-  "version": "1.0.1",
-  "notes": "v1.0.1 hotfix: Windows 11 tray left-click (NIN_SELECT/NIN_KEYSELECT), crisp 32x32 GdiFlush tray badge icon, and re-launching RuSwitcher.exe opens Settings dialog directly."
+  "sha256": "7f294866222db738e7669b90855d2678c5ddf2945404cd1be56c573eb016840e",
+  "url": "https://github.com/iLuckyStar/RuSwitcher/releases/tag/win-v1.1.0",
+  "version": "1.1.0",
+  "notes": "v1.1.0: Zero false positives (live ISpellChecker veto, one-way prefix rules, 180+ brands/dev terms), mid-edit hands-off mode, IDE/xterm.js triple guard, Chrome/Edge omnibox autocomplete fix (#47), 2-pass SmartConvert (#59), multi-word phrase-tail, Win+V invisible clipboard (#44), and 4x HiDPI tray badge."
 }

@@ -17,6 +17,7 @@ constexpr UINT kLineMessage = WM_APP + 6;
 constexpr UINT kInstantMessage = WM_APP + 7;
 constexpr UINT kInputMessage = WM_APP + 8;
 constexpr UINT kShowSettingsMessage = WM_APP + 9;
+constexpr UINT kEmptyCheckMessage = WM_APP + 10;
 constexpr wchar_t kMessageWindowClass[] = L"RuSwitcher.Native.MessageWindow";
 
 ruswitcher::Engine* g_engine{};
@@ -54,6 +55,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     }
     if (message == kInstantMessage && g_engine) {
         g_engine->on_instant_triggered(static_cast<std::uint64_t>(wparam));
+        return 0;
+    }
+    if (message == kEmptyCheckMessage && g_engine) {
+        g_engine->on_empty_check(static_cast<std::uint64_t>(wparam));
         return 0;
     }
     if (message == WM_TIMER) {
@@ -108,9 +113,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         return 1;
     }
 
+    ruswitcher::init_diagnostics();
     ruswitcher::Settings settings;
     // Warm up offline 80k frequency dictionaries and Windows SpellChecker before first keystroke.
     ruswitcher::Dict::warm_up();
+    ruswitcher::log_event(L"startup: RuSwitcher v1.1.0 initialized");
 
     ruswitcher::Engine engine(window, &settings);
     engine.set_enabled(settings.enabled());

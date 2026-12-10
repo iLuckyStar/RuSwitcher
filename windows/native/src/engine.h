@@ -25,6 +25,7 @@ public:
     void change_case() noexcept;
     void on_boundary_triggered() noexcept;
     void on_instant_triggered(std::uint64_t generation) noexcept;
+    void on_empty_check(std::uint64_t generation) noexcept;
     void drain_input() noexcept;
     void refresh_hotkeys() noexcept;
     void poll_deferred() noexcept;
@@ -33,6 +34,8 @@ public:
     bool enabled() const noexcept;
     void set_layout_pair(HKL first, HKL second) noexcept;
     void remember_foreground() noexcept;
+    void clear_session_exceptions() noexcept;
+    std::size_t session_exceptions_count() const noexcept;
 
     std::wstring last_foreground_process() const;
     std::wstring last_auto_word() const;

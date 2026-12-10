@@ -27,9 +27,68 @@ struct SavedClipboardFormat {
     }
 };
 
+HGLOBAL clone_memory(const void* data, SIZE_T bytes) noexcept {
+    HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!handle) return nullptr;
+    void* destination = GlobalLock(handle);
+    if (!destination) {
+        GlobalFree(handle);
+        return nullptr;
+    }
+    CopyMemory(destination, data, bytes);
+    GlobalUnlock(handle);
+    return handle;
+}
+
+struct TransientFormats {
+    UINT exclude_monitor{};
+    UINT can_include_history{};
+    UINT can_upload_cloud{};
+};
+
+const TransientFormats& transient_formats() noexcept {
+    static const TransientFormats tf{
+        RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"),
+        RegisterClipboardFormatW(L"CanIncludeInClipboardHistory"),
+        RegisterClipboardFormatW(L"CanUploadToCloudClipboard")
+    };
+    return tf;
+}
+
+bool is_transient_exclusion_format(UINT format) noexcept {
+    const auto& tf = transient_formats();
+    return format != 0 &&
+           (format == tf.exclude_monitor ||
+            format == tf.can_include_history ||
+            format == tf.can_upload_cloud);
+}
+
+// Tag clipboard write as transient so Windows 10/11 Clipboard History (Win+V), Cloud Clipboard,
+// and third-party managers (Ditto, CopyQ) never record our temporary conversion text (#44).
+void tag_clipboard_transient() noexcept {
+    const auto& tf = transient_formats();
+    if (tf.exclude_monitor) {
+        if (HGLOBAL h = clone_memory("", 1)) {
+            if (!SetClipboardData(tf.exclude_monitor, h)) GlobalFree(h);
+        }
+    }
+    const DWORD zero = 0;
+    if (tf.can_include_history) {
+        if (HGLOBAL h = clone_memory(&zero, sizeof(zero))) {
+            if (!SetClipboardData(tf.can_include_history, h)) GlobalFree(h);
+        }
+    }
+    if (tf.can_upload_cloud) {
+        if (HGLOBAL h = clone_memory(&zero, sizeof(zero))) {
+            if (!SetClipboardData(tf.can_upload_cloud, h)) GlobalFree(h);
+        }
+    }
+}
+
 // GDI handles and owner-drawn private formats cannot be copied as raw HGLOBAL memory;
 // images survive via CF_DIB / CF_DIBV5 and rich text survives via registered formats (>= 0xC000).
 bool is_cloneable_memory_format(UINT format) noexcept {
+    if (is_transient_exclusion_format(format)) return false;
     switch (format) {
         case CF_TEXT:
         case CF_OEMTEXT:
@@ -108,19 +167,6 @@ bool send_ctrl_chord(WORD key, UINT* inserted = nullptr) noexcept {
     return false;
 }
 
-HGLOBAL clone_memory(const void* data, SIZE_T bytes) noexcept {
-    HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    if (!handle) return nullptr;
-    void* destination = GlobalLock(handle);
-    if (!destination) {
-        GlobalFree(handle);
-        return nullptr;
-    }
-    CopyMemory(destination, data, bytes);
-    GlobalUnlock(handle);
-    return handle;
-}
-
 }  // namespace
 
 struct ClipboardSnapshot::Impl {
@@ -190,10 +236,9 @@ bool ClipboardSnapshot::capture() noexcept {
             total += bytes;
         }
 
-        const DWORD seq = GetClipboardSequenceNumber();
         if (!lock.close()) return false;
         impl_->formats = std::move(formats);
-        impl_->sequence = seq;
+        impl_->sequence = GetClipboardSequenceNumber();
         impl_->captured = true;
         return true;
     } catch (...) {
@@ -236,6 +281,10 @@ bool ClipboardSnapshot::restore() noexcept {
         } else {
             success = false;
         }
+    }
+    if (!impl_->formats.empty()) {
+        // Prevent Win+V / Ditto from creating a duplicate history entry when restoring user's snapshot.
+        tag_clipboard_transient();
     }
 
     impl_->captured = false;
@@ -297,6 +346,7 @@ CopySelectionStatus copy_selection_checked(std::wstring& text, ClipboardSnapshot
             }
             GlobalUnlock(handle);
             lock.close();
+            state->sequence = GetClipboardSequenceNumber();
 
             return !text.empty() ? CopySelectionStatus::Copied : CopySelectionStatus::NoSelection;
         }
@@ -329,14 +379,16 @@ bool paste_text(const std::wstring& text, ClipboardSnapshot& snapshot,
     if (!EmptyClipboard()) return false;
 
     if (!SetClipboardData(CF_UNICODETEXT, data.handle)) {
+        lock.close();
         state->changed = true;
         state->sequence = GetClipboardSequenceNumber();
         return false;
     }
     data.handle = nullptr;
+    tag_clipboard_transient();
     state->changed = true;
-    state->sequence = GetClipboardSequenceNumber();
     if (!lock.close()) return false;
+    state->sequence = GetClipboardSequenceNumber();
 
     UINT inserted = 0;
     const bool sent = send_ctrl_chord('V', &inserted);

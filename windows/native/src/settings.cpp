@@ -470,8 +470,7 @@ bool Settings::is_never_convert_prefix(std::wstring_view prefix) const noexcept 
         auto norm = normalize_token(prefix);
         if (norm.empty()) return false;
         for (const auto& item : never_convert_) {
-            const auto n = (std::min)(norm.size(), item.size());
-            if (n > 0 && norm.compare(0, n, item, 0, n) == 0) return true;
+            if (item.size() >= norm.size() && item.compare(0, norm.size(), norm) == 0) return true;
         }
     } catch (...) {}
     return false;

@@ -50,6 +50,23 @@ bool is_hebrew_letter(wchar_t c) noexcept {
     return (c >= 0x0590 && c <= 0x05FF);
 }
 
+// AURA-inspired Cyrillic consonant cluster guard: rejects gibberish like "икфсршш" ("brachii")
+// that Windows ISpellChecker occasionally lets slip, while preserving legitimate "-ств-" / "-нтр-" clusters.
+bool has_unnatural_cyrillic_consonant_run(std::wstring_view word) noexcept {
+    int run = 0;
+    for (wchar_t raw : word) {
+        wchar_t c = raw;
+        if (c >= L'\u0410' && c <= L'\u042f') c = static_cast<wchar_t>(c + 0x20);
+        else if (c == L'\u0401') c = L'\u0451';
+        const bool cons = wcschr(L"\u0431\u0432\u0433\u0434\u0436\u0437\u0439\u043a\u043b\u043c\u043d"
+                                 L"\u043f\u0440\u0441\u0442\u0444\u0445\u0446\u0447\u0448\u0449", c) != nullptr &&
+                          c != L'\0';
+        run = cons ? (run + 1) : 0;
+        if (run >= 6) return true;
+    }
+    return false;
+}
+
 // Critical Windows ISpellChecker guard:
 // Windows ru-RU ISpellChecker accepts Latin tokens ("ssh", "git", "qwerty") and
 // both en-US & ru-RU split on punctuation ("k.lb", "f[[f[f", "dc`") as VALID!
@@ -237,6 +254,10 @@ bool Dict::is_valid_target(std::wstring_view lower_word, HKL layout) noexcept {
     if (lower_word.size() >= 3 && FreqDict::is_supported(lang) &&
         FreqDict::contains(lower_word, lang)) {
         return true;
+    }
+    if ((lang == LANG_RUSSIAN || lang == LANG_UKRAINIAN || lang == LANG_BELARUSIAN) &&
+        has_unnatural_cyrillic_consonant_run(lower_word)) {
+        return false;
     }
     return is_valid_word_or_name(lower_word, layout);
 }

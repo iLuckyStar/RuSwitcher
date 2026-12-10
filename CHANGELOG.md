@@ -7,6 +7,46 @@ RuSwitcher is an open-source, lightweight, keyboard layout switcher and auto-cor
 
 ---
 
+## [1.1.0] — 2026-12-10
+
+### Deep Reliability, Zero-False-Positive & App-Compatibility Upgrade (Native x64 C++20)
+*Comprehensive post-audit release incorporating battle-tested mechanisms from upstream RuSwitcher **3.5.1 + PR #52** (`#44`, `#47`, `#59`, `#61`) and **AURA Switcher v0.11.7** (`handsOff`, IDE whole-line copy guard, `xterm.js` detection, 4× HiDPI tray rendering).*
+
+#### Eliminated False Positives & Detection Bugs
+- **Fixed One-Way Prefix Exception Matching (`settings.cpp`, `engine.cpp`, `instant_switch.cpp`):**
+  - Eliminated symmetric `std::min` prefix bug where short words in `NeverConvert` or developer lists (e.g. `го`, `ок`, `qt`, `dto`) blocked longer words (`голова`, `около`, `вещество`). Prefix protection now strictly checks `term.size() >= typed_prefix.size()`, protecting 3-letter tokens (`dto`, `вуз`) while allowing 4th-letter mistypes (`dtot` → `веще`, `вузф` → `depa`) to convert immediately.
+- **Prevented Instant-Conversion Stubs from Poisoning Session Learning (`engine.cpp`):**
+  - Undoing or recording a 3–6 letter mid-word instant conversion no longer inserts incomplete word stubs (`ghb`) into `session_exceptions` or `last_auto_word_orig`; instead, it cleanly suppresses auto-conversion until the end of the current word.
+- **Live 200k+ Windows `ISpellChecker` Source-Word Veto on Instant Candidates (`engine.cpp`):**
+  - Positive candidates from the pure-memory `InstantSwitch` detector (~0.5% of keystrokes) are now cross-checked against the system `ISpellChecker` (`~40 µs`), preventing real words absent from the 80k movie-subtitle corpus (e.g. `вуз`, `сми`, `ндс`, `гост`) from ever flipping layouts mid-word.
+- **Cyrillic Consonant-Cluster Gibberish Filter & Strict Trailing Cut Walk (`dict.cpp`, `text_fixes.cpp`):**
+  - Rejected unnatural 6+ consecutive Cyrillic consonant clusters (e.g. `brachii` → `икфсршш`) while preserving legitimate `-ств-` words (`агентство`).
+  - Removed `FreqDict` subtitle truncation fragments from trailing-punctuation disambiguation (`resolveTrailing`, upstream 3.5.1 parity).
+- **Expanded Domain, Developer, Fintech & Slang Vocabulary (`brand_words.h`, `instant_switch.cpp`, `text_fixes.cpp`):**
+  - Added 30+ modern tools/brands (`VSCodium`, `KiloCode`, `Antigravity`, `OmniRoute`, `MCPHub`, `cTrader`, `Bybit`, `Tinkoff`, `ClickHouse`, `DuckDB`, `Obsidian`, `Playwright`, `Tailscale`, `WireGuard`, `WezTerm`, `Alacritty`, `WinGet`, etc.) and common technical/Russian abbreviations (`ctrl`, `dto`, `nft`, `cex`, `tldr`, `jsonc`, `jsonl`, `ndjson`, `fcntl`, `hwnd`, `вуз`, `ндс`, `инн`, `огрн`, `снилс`, `гост`, `сми`, `кста`, `крч`, `щас`, `ваще`). **0/420 false positives** on the domain torture suite and **0.000% FP / 96.92% RU & 96.50% EN recall** on the 80k corpus.
+
+#### Fixed Real-World App, Browser, IDE & Editing Edge Cases
+- **Mid-Edit `hands_off` Protection (`engine.cpp`):**
+  - Navigating into existing text via Arrow keys, `Home`/`End`, `Delete`, mid-word shortcuts, or Backspacing across a space now engages `hands_off_until_boundary` (auto-cleared via UIA if the field was completely emptied, e.g. `Ctrl+A` → `Backspace`). Manual conversion hotkeys remain active while automatic conversion never corrupts mid-word edits.
+- **Triple Protection for IDEs & Integrated `xterm.js` Terminals (`input_safety.cpp`, `engine.cpp`):**
+  - Pressing Double Ctrl with an empty buffer inside VS Code / VSCodium / Cursor / Antigravity / JetBrains IDEs no longer sends `Ctrl+C` (`SIGINT`) into integrated `xterm-helper-textarea` terminals and no longer copies/corrupts the entire current code line when nothing is selected (`probe_uia_selection_state` + `is_copied_whole_line`).
+- **Browser Omnibox / Inline Autocomplete Support (`#47`, `input_safety.cpp`, `engine.cpp`):**
+  - Detects highlighted inline autocomplete suggestions and end-of-omnibox carets in Chromium/Firefox browsers (`Chrome`, `Edge`, `Brave`, `Vivaldi`, `Yandex`, `Arc`, `Zen`, `Aside` `#61`) via UIA and dismisses the suggestion with forward `VK_DELETE` before `VK_BACK`, curing left-over leading letters (`пше` → `git`, never `пgit`).
+- **Two-Pass `SmartConvert` Selection & Multi-Word Phrase-Tail Fix (`#59`, `PR #52`, `text_fixes.cpp`):**
+  - Fixed single-script multi-word selections (`сдщгвадфку сущ` → `cloudflare ceo`, `ghbdtn vs` → `привет мы`) and 1–2 letter functional words (`z yt vjue` → `я не могу`).
+  - Upgraded `NeighborWords` retroactive fix (`plan_phrase_tail`) to repair up to 3 preceding short/mistyped tokens (`z yt vj` → `я не мо`, `Привет, dj gfitn` → `Привет, во пашет`) while guarding valid preceding words (`Spain vs ...`).
+- **Leading Wrappers, Paired Quotes & Slash Commands (`text_fixes.cpp`):**
+  - Supports `(ghbdtn)` → `(привет)`, RU-PC `Shift+2` paired quotes `@ghbdtn@` → `"привет"`, and AI/chat slash commands `.сщьзфсе` → `/compact` while keeping `@mentions` and `#hashtags` untouched.
+- **Invisible Clipboard History (`Win+V`, `#44`) & Sequence Race Fix (`clipboard.cpp`):**
+  - Tags temporary clipboard writes/restores with `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory=0`, and `CanUploadToCloudClipboard=0`, and reads `GetClipboardSequenceNumber()` strictly after `CloseClipboard()`.
+- **True Kernel `CapsLock` Sync, `AltGr` (`0x21D`) Filter & Multi-Tap Buffer Case Cycling (`engine.cpp`).**
+
+#### UX & Diagnostics Polish
+- **4× Supersampled Taskbar-DPI Tray Badge (`tray.cpp`):** Crisp anti-aliased `EN` / `РУ` badge rendered at 4× resolution for the taskbar monitor's exact DPI, plus 1-click session-exception reset and diagnostic log viewer.
+- **Startup Log Hygiene (`diagnostics.cpp`):** Automatically purges/rotates oversized legacy `native.log` files at startup and records privacy-safe structured telemetry (lengths, apps, and verdicts only — never typed words).
+
+---
+
 ## [1.0.1] — 2026-12-10
 
 ### Tray Icon & Settings UX Hotfix

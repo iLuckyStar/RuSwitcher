@@ -45,9 +45,21 @@ int main() {
         assert(!is_auto_convert_denied(app, false));
     }
 
-    // 5. Win11 Notepad detection
+    // 5. Win11 Notepad & expanded browser/editor detection
     assert(is_winui_notepad(L"notepad.exe", nullptr));
     assert(!is_winui_notepad(L"chrome.exe", nullptr));
+    assert(is_browser_process(L"aside.exe"));
+    assert(is_code_editor(L"vscodium.exe"));
+    assert(is_code_editor(L"kilo.exe"));
+    assert(is_code_editor(L"antigravity.exe"));
+
+    // 6. IDE empty-selection single-line auto-copy filter
+    assert(is_copied_whole_line(L"    const int x = 42;\r\n"));
+    assert(is_copied_whole_line(L"foo()\n"));
+    assert(!is_copied_whole_line(L"foo()"));
+    assert(!is_copied_whole_line(L"line1\r\nline2"));
+    assert(!is_copied_whole_line(L"line1\r\nline2\r\n"));
+    assert(!is_copied_whole_line(L""));
 
     // 6. Protection service lifecycle never blocks or crashes
     start_input_protection();

@@ -153,6 +153,11 @@ int main() {
     assert(copied == L"ghbdtn");
     assert(paste_text(L"\u043f\u0440\u0438\u0432\u0435\u0442", snap, target));
     assert(mock::get_unicode() == L"\u043f\u0440\u0438\u0432\u0435\u0442");
+    // Verify Win+V Clipboard History exclusion formats (#44) are tagged on paste!
+    const UINT fmt_excl = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+    const UINT fmt_hist = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
+    assert(fmt_excl != 0 && mock::clip.count(fmt_excl) == 1);
+    assert(fmt_hist != 0 && mock::clip.count(fmt_hist) == 1);
     assert(snap.restore());
     assert(mock::get_unicode() == L"User Important Clipboard \u0422\u0435\u043a\u0441\u0442");
     assert(mock::clip.count(CF_DIB) == 1 && mock::clip[CF_DIB][4] == 99);

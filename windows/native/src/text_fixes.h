@@ -61,14 +61,25 @@ bool should_auto_convert(std::wstring_view typed, std::wstring_view converted,
                          HKL source, HKL target, bool caps,
                          WordStatus (*checker)(std::wstring_view, HKL) noexcept = &Dict::word_status) noexcept;
 
-// Full word-end auto-convert plan: trailing punctuation split (#15), ambiguity walk (#35),
-// Russian-habit punctuation translation (#41), proper nouns (e571e8d), never-convert check.
+// Full word-end auto-convert plan: leading/trailing punctuation split (#15), ambiguity walk (#35),
+// Russian-habit punctuation translation (#41), proper nouns (e571e8d), slash commands (.сщьзфсе -> /compact),
+// and never-convert check.
 AutoConvertPlan plan_auto_convert(
     std::wstring_view typed, std::wstring_view converted,
     HKL source, HKL target, bool caps,
     bool (*never_convert_fn)(std::wstring_view, void*) noexcept = nullptr,
     void* never_convert_ctx = nullptr,
     WordStatus (*checker)(std::wstring_view, HKL) noexcept = &Dict::word_status);
+
+struct PhraseTailPlan {
+    std::size_t replace_char_count{0};  // Total chars from end of `line_before_current` to replace (including trailing space)
+    std::wstring replacement_prefix;    // Converted head prefix (ending with space) to prepend before current converted word
+};
+
+// PR #52 / SmartConvert.lineTail upgrade: given the typed line prefix BEFORE the current word
+// (ending with a single space), determines whether 1..3 preceding short/mistyped tokens should be
+// retroactively converted along with the current word toward `target`.
+PhraseTailPlan plan_phrase_tail(std::wstring_view line_before_current, HKL source, HKL target) noexcept;
 
 // Determines confirmed language of a completed word for short-word context tracking.
 HKL context_word_language(std::wstring_view word, HKL first, HKL second,

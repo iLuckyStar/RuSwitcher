@@ -17,24 +17,72 @@ constexpr std::wstring_view kRuAllKeys =
     L"\u0440\u043e\u043b\u0434\u044f\u0447\u0441\u043c\u0438\u0442\u044c"
     L"\u0445\u044a\u0436\u044d\u0431\u044e\u0451";
 
-constexpr std::wstring_view kProtectedTerms[] = {
+constexpr std::wstring_view kProtectedEnTerms[] = {
     // Non-dictionary / technical Latin tokens that must NEVER flip EN -> RU while typing.
+    // Checked strictly as one-way prefixes (`term.size() >= en_side.size()`), so 3-letter
+    // acronyms protect themselves without blocking 4-letter mistyped Russian words!
     L"pdf", L"wtf", L"http", L"https", L"www", L"ftp", L"git", L"ssh", L"scp",
-    L"svn", L"json", L"yaml", L"yml", L"toml", L"xml", L"html", L"css", L"sql",
-    L"api", L"sdk", L"cli", L"gui", L"tcp", L"udp", L"dns", L"url", L"uri",
-    L"utf", L"ascii", L"regex", L"npm", L"npx", L"pip", L"pypi", L"pytest",
-    L"mypy", L"ruff", L"cmake", L"gcc", L"clang", L"llvm", L"msvc", L"qt",
-    L"qmake", L"bash", L"zsh", L"pwsh", L"powershell", L"cmd", L"wsl",
-    L"vim", L"nvim", L"emacs", L"tmux", L"vscode", L"gradle", L"maven",
-    L"linux", L"ubuntu", L"unix", L"posix", L"ssl", L"tls", L"oauth", L"jwt",
-    L"graphql", L"grpc", L"protobuf", L"websocket", L"ngrok", L"wget", L"curl",
+    L"svn", L"json", L"jsonc", L"jsonl", L"ndjson", L"yaml", L"yml", L"toml", L"xml",
+    L"html", L"css", L"sql", L"sqli", L"api", L"sdk", L"cli", L"gui", L"tcp", L"udp",
+    L"dns", L"url", L"uri", L"utf", L"ascii", L"regex", L"npm", L"npx", L"uvx",
+    L"pip", L"pipx", L"pypi", L"pytest", L"pyright", L"mypy", L"ruff", L"cmake",
+    L"gcc", L"clang", L"llvm", L"msvc", L"vcpkg", L"winget", L"vcxproj", L"csproj",
+    L"qt", L"qmake", L"bash", L"zsh", L"pwsh", L"powershell", L"cmd", L"wsl",
+    L"vim", L"nvim", L"emacs", L"tmux", L"vscode", L"vscodium", L"gradle", L"maven",
+    L"linux", L"ubuntu", L"unix", L"posix", L"ssl", L"tls", L"oauth", L"oidc", L"jwt",
+    L"graphql", L"grpc", L"trpc", L"protobuf", L"websocket", L"ngrok", L"wget", L"curl",
     L"sudo", L"chmod", L"chown", L"rsync", L"grep", L"awk", L"sed", L"aws",
-    L"azure", L"gcp", L"kilo", L"github", L"gitlab", L"localhost", L"docker",
+    L"azure", L"gcp", L"kilo", L"kilocode", L"github", L"gitlab", L"localhost", L"docker",
     L"podman", L"kubectl", L"helm", L"psql", L"sqlite", L"redis", L"nginx",
-    L"thx", L"omg", L"idk", L"imo", L"tbh", L"fyi", L"asap", L"brb", L"afk",
+    L"thx", L"pls", L"plz", L"omg", L"idk", L"imo", L"imho", L"tbh", L"fyi", L"btw",
+    L"nvm", L"smh", L"irl", L"tldr", L"nsfw", L"asap", L"brb", L"afk", L"glhf", L"ggwp",
     L"qwerty", L"asdf", L"zxcv", L"fps", L"gpu", L"cpu", L"ssd", L"hdd",
     L"usb", L"vpn", L"sha", L"md5", L"png", L"jpg", L"jpeg", L"gif", L"svg",
-    L"webp", L"mp3", L"mp4", L"mkv", L"pdb", L"cfg", L"ctx", L"ptr", L"idx"
+    L"webp", L"mp3", L"mp4", L"mkv", L"flac", L"xlsx", L"docx", L"pptx", L"djvu",
+    L"pdb", L"cfg", L"ctx", L"ptr", L"idx", L"dto", L"orm", L"ssr", L"csr", L"hmr",
+    L"ast", L"lsp", L"mcp", L"rag", L"llm", L"gpt", L"ceo", L"cto", L"cfo", L"coo",
+    L"cpo", L"vip", L"faq", L"diy", L"eta", L"tbd", L"tba", L"aka", L"roi", L"kpi",
+    L"kyc", L"aml", L"pnl", L"nft", L"cex", L"dex", L"dao", L"defi", L"usdt", L"usdc",
+    L"ohlc", L"ohlcv", L"vwap", L"twap", L"macd", L"ctrl", L"hwnd", L"hkl", L"wndproc",
+    L"wparam", L"lparam", L"dword", L"qword", L"nullptr", L"constexpr", L"noexcept",
+    L"fcntl", L"ioctl", L"epoll", L"kqueue", L"stdin", L"stdout", L"stderr", L"errno",
+    L"strcmp", L"strncmp", L"strcpy", L"strlen", L"memcpy", L"memset", L"ajv", L"zod"
+};
+
+constexpr std::wstring_view kProtectedRuTerms[] = {
+    // Common Russian abbreviations, acronyms & colloquial words absent from 50k subtitles
+    // that must NEVER flip RU -> EN while typing (e.g. "вуз" -> "dep").
+    L"\u0432\u0443\u0437",             // вуз
+    L"\u043d\u0434\u0441",             // ндс
+    L"\u0438\u043d\u043d",             // инн
+    L"\u043e\u0433\u0440\u043d",       // огрн
+    L"\u0441\u043d\u0438\u043b\u0441", // снилс
+    L"\u0433\u043e\u0441\u0442",       // гост
+    L"\u0441\u043d\u0438\u043f",       // снип
+    L"\u0441\u043c\u0438",             // сми
+    L"\u043c\u0441\u043a",             // мск
+    L"\u0441\u043f\u0431",             // спб
+    L"\u0435\u043a\u0431",             // екб
+    L"\u043d\u0441\u043a",             // нск
+    L"\u043a\u0440\u0434",             // крд
+    L"\u0441\u043d\u0433",             // снг
+    L"\u043e\u043e\u043d",             // оон
+    L"\u0441\u0448\u0430",             // сша
+    L"\u043f\u0430\u043e",             // пао
+    L"\u0437\u0430\u043e",             // зао
+    L"\u043d\u043a\u043e",             // нко
+    L"\u043a\u043e\u0430\u043f",       // коап
+    L"\u043a\u0441\u0442\u0430",       // кста
+    L"\u043a\u0440\u0447",             // крч
+    L"\u0449\u0430\u0441",             // щас
+    L"\u0432\u0430\u0449\u0435",       // ваще
+    L"\u043f\u043b\u0437",             // плз
+    L"\u0441\u043f\u0441",             // спс
+    L"\u043f\u0436\u043b",             // пжл
+    L"\u0438\u043c\u0445\u043e",       // имхо
+    L"\u043a\u0440\u0438\u043d\u0436", // кринж
+    L"\u0432\u0430\u0439\u0431",       // вайб
+    L"\u0440\u043e\u0444\u043b"        // рофл
 };
 
 constexpr wchar_t fold(wchar_t c) noexcept {
@@ -123,16 +171,26 @@ bool is_repeated_or_laughter(std::wstring_view w) noexcept {
     return false;
 }
 
-bool protected_prefix(std::wstring_view en_side) noexcept {
-    auto overlaps = [en_side](std::wstring_view term) noexcept {
-        const auto n = (std::min)(en_side.size(), term.size());
-        return n > 0 && en_side.substr(0, n) == term.substr(0, n);
+bool protected_en_prefix(std::wstring_view en_side) noexcept {
+    if (en_side.empty()) return false;
+    auto is_prefix_of = [en_side](std::wstring_view term) noexcept {
+        return term.size() >= en_side.size() && term.compare(0, en_side.size(), en_side) == 0;
     };
-    for (auto term : kProtectedTerms) {
-        if (overlaps(term)) return true;
+    for (auto term : kProtectedEnTerms) {
+        if (is_prefix_of(term)) return true;
     }
     for (auto term : ruswitcher::kBrandWords) {
-        if (overlaps(term)) return true;
+        if (is_prefix_of(term)) return true;
+    }
+    return false;
+}
+
+bool protected_ru_prefix(std::wstring_view ru_side) noexcept {
+    if (ru_side.empty()) return false;
+    for (auto term : kProtectedRuTerms) {
+        if (term.size() >= ru_side.size() && term.compare(0, ru_side.size(), ru_side) == 0) {
+            return true;
+        }
     }
     return false;
 }
@@ -204,9 +262,11 @@ bool should_instant_convert(std::wstring_view typed,
     if (is_repeated_or_laughter(a) || is_repeated_or_laughter(b)) return false;
     if (ruswitcher::is_built_in_never_convert(a) || ruswitcher::is_built_in_never_convert(b)) return false;
 
-    // Veto developer/brand prefixes when the user is typing in English (never hijack EN dev tokens into RU!),
-    // while still allowing mistyped Cyrillic (e.g. "вщслук" -> "docker", "знерщт" -> "python") to fix to EN!
-    if (!source_is_russian && !has_prose_punct && protected_prefix(a)) return false;
+    // Veto developer/brand prefixes when typing in English, and Russian abbreviations when typing in Russian,
+    // using strict one-way prefix matching (`term.size() >= prefix.size()`) so 3-letter acronyms never block
+    // 4-letter mistyped words (e.g. "dto" stays EN, while "dtot" -> "веще" and "вузф" -> "depa" convert!).
+    if (!source_is_russian && !has_prose_punct && protected_en_prefix(a)) return false;
+    if (source_is_russian && protected_ru_prefix(a)) return false;
 
     const LANGID src_lang = source_is_russian ? LANG_RUSSIAN : LANG_ENGLISH;
     const LANGID dst_lang = source_is_russian ? LANG_ENGLISH : LANG_RUSSIAN;

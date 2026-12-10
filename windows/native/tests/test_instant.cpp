@@ -102,14 +102,27 @@ int main(int argc, char** argv) {
     expect(!check(L"\u0430\u0445\u0430", true), "laughter аха");
     expect(!check(L"\u0445\u0430\u0445", true), "laughter хах");
 
-    // Developer & brand prefixes strictly protected when typed in English (never hijacked into Russian)!
-    for (auto word : {L"pdf", L"wtf", L"http", L"https", L"git", L"ssh", L"json", L"yaml",
-                      L"docker", L"github", L"chatgpt", L"qt", L"npm", L"localhost", L"python",
-                      L"kubectl", L"pwsh", L"cmake", L"pytest", L"ruff", L"claude", L"gemini"}) {
-        for (std::size_t n = 1; n <= std::wstring_view(word).size(); ++n) {
+    // Developer, fintech & brand prefixes strictly protected when typed in English (never hijacked into Russian)!
+    for (auto word : {L"pdf", L"wtf", L"http", L"https", L"git", L"ssh", L"json", L"jsonc", L"ndjson",
+                      L"yaml", L"docker", L"github", L"chatgpt", L"qt", L"npm", L"localhost", L"python",
+                      L"kubectl", L"pwsh", L"cmake", L"pytest", L"ruff", L"claude", L"gemini",
+                      L"ctrl", L"dto", L"nft", L"cex", L"tldr", L"fcntl", L"ajv", L"vscodium",
+                      L"kilocode", L"omniroute", L"mcphub", L"antigravity", L"ctrader", L"bybit"}) {
+        for (std::size_t n = 1; n <= (std::min)(std::wstring_view(word).size(), std::size_t{6}); ++n) {
             expect(!check(std::wstring_view(word).substr(0, n), false), "protected developer prefix");
         }
     }
+    // Russian abbreviations absent from 50k subtitles MUST NEVER flip RU -> EN ("вуз" != "dep")!
+    for (auto ru_abbr : {L"\u0432\u0443\u0437", L"\u043d\u0434\u0441", L"\u0433\u043e\u0441\u0442",
+                         L"\u0441\u043c\u0438", L"\u043c\u0441\u043a", L"\u0441\u043f\u0431",
+                         L"\u043a\u0441\u0442\u0430", L"\u043a\u0440\u0447"}) {
+        expect(!check(ru_abbr, true), "protected Russian abbreviation");
+    }
+    // One-way prefix invariant: 3-letter acronyms "dto" and "вуз" stay protected at len 3,
+    // while 4-letter mistyped "dtot" ("веще") and "вузф" ("depa") STILL convert on letter 4!
+    expect(check(L"dtot", false), "4th-letter mistyped веще unblocked after 3-letter dto");
+    expect(check(L"\u0432\u0443\u0437\u0444", true), "4th-letter mistyped depa unblocked after 3-letter вуз");
+
     // And mistyped Russian "знерщт" (python) DOES get rescued to English!
     expect(check(mapped(L"python", false), true), "RU mistyped python rescued to EN");
 

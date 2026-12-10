@@ -29,6 +29,7 @@ HKL installed_layout(LANGID language) {
 }
 
 void test_brand_words() {
+    assert(std::is_sorted(std::begin(kBrandWords), std::end(kBrandWords)));
     assert(is_brand_word(L"chatgpt"));
     assert(is_brand_word(L"ChatGPT"));
     assert(is_brand_word(L"github"));
@@ -41,10 +42,16 @@ void test_brand_words() {
     assert(is_brand_word(L"docker"));
     assert(is_brand_word(L"kubernetes"));
     assert(is_brand_word(L"deepseek"));
+    assert(is_brand_word(L"antigravity"));
+    assert(is_brand_word(L"kilocode"));
+    assert(is_brand_word(L"vscodium"));
+    assert(is_brand_word(L"omniroute"));
+    assert(is_brand_word(L"ctrader"));
+    assert(is_brand_word(L"tinkoff"));
     assert(!is_brand_word(L"notabrandword"));
     assert(!is_brand_word(L"ab"));
     assert(!is_brand_word(L""));
-    std::cout << "[PASS] Brand words tests (154 entries binary search)\n";
+    std::cout << "[PASS] Brand words tests (strictly sorted binary search)\n";
 }
 
 void test_freq_dict() {
@@ -189,13 +196,17 @@ void test_convert_text_bidirectional() {
     assert(convert_text_bidirectional(L"Ghbdtn Vbh!") == L"Привет Мир!");
     assert(convert_text_bidirectional(L"ghtlkj d ьшчув") == L"предло в mixed");
 
-    // Smart selection conversion: preserves valid words in mixed sentences while fixing mistyped ones
+    // Smart selection conversion: 2-pass SmartConvert + Issue #59 dual-valid & 1-2 char signalFlip!
     const HKL en = reinterpret_cast<HKL>(static_cast<ULONG_PTR>(0x0409));
     const HKL ru = reinterpret_cast<HKL>(static_cast<ULONG_PTR>(0x0419));
     assert(convert_selection_smart(L"Привет ghbdtn", en, ru) == L"Привет привет");
     assert(convert_selection_smart(L"ghbdtn vbh", en, ru) == L"привет мир");
+    assert(convert_selection_smart(L"Hello world ghbdtn vbh", en, ru) == L"Hello world привет мир");
+    assert(convert_selection_smart(L"z yt vjue", en, ru) == L"я не могу");
+    assert(convert_selection_smart(L"сдщгвадфку сущ", en, ru) == L"cloudflare ceo");
+    assert(convert_selection_smart(L"ghbdtn vs", en, ru) == L"привет мы");
     assert(convert_selection_smart(mixed, en, ru) == expected);
-    std::cout << "[PASS] Bidirectional & smart selection conversion tests\n";
+    std::cout << "[PASS] Bidirectional & 2-pass smart selection conversion tests (#59)\n";
 }
 
 void test_upstream_351_auto_convert_pipeline() {
@@ -285,7 +296,37 @@ void test_upstream_351_auto_convert_pipeline() {
     auto never_house = [](std::wstring_view w, void*) noexcept -> bool { return w == L"рщгыу"; };
     assert(!plan_auto_convert(L"рщгыу", L"house", ru, en, false, never_house).should_convert);
 
-    std::cout << "[PASS] Upstream 3.5.1 auto-convert pipeline (#15, #22, #34, #35, #41, #49, #51, #54, ShortWords, NeverConvert)\n";
+    // Leading wrappers, paired RU-PC Shift+2 quotes (@...@), and slash commands (.сщьзфсе -> /compact)
+    {
+        auto p_paren = plan_auto_convert(L"(ghbdtn)", L"(привет)", en, ru, false);
+        assert(p_paren.should_convert && p_paren.replacement == L"(привет)");
+        auto p_quote = plan_auto_convert(L"@ghbdtn@", L"\"привет\"", en, ru, false);
+        assert(p_quote.should_convert && p_quote.replacement == L"\"привет\"");
+        auto p_slash = plan_auto_convert(L".сщьзфсе", L"/compact", ru, en, false);
+        assert(p_slash.should_convert && p_slash.replacement == L"/compact");
+        // Unpaired @mention and #hashtag MUST NEVER auto-convert!
+        assert(!plan_auto_convert(L"@ghbdtn", L"\"привет", en, ru, false).should_convert);
+        assert(!plan_auto_convert(L"#ghbdtn", L"№привет", en, ru, false).should_convert);
+    }
+
+    // Multi-word PhraseTail retroactive fix (PR #52 lineTail upgrade)
+    {
+        auto t1 = plan_phrase_tail(L"dj ", en, ru);
+        assert(t1.replace_char_count == 3 && t1.replacement_prefix == L"во ");
+        auto t2 = plan_phrase_tail(L"z yt ", en, ru);
+        assert(t2.replace_char_count == 5 && t2.replacement_prefix == L"я не ");
+        auto t3 = plan_phrase_tail(L"Привет, dj ", en, ru);
+        assert(t3.replace_char_count == 3 && t3.replacement_prefix == L"во ");
+        // Guard: "Spain vs " must NOT rewrite "vs" after valid English "Spain"!
+        auto t4 = plan_phrase_tail(L"Spain vs ", en, ru);
+        assert(t4.replace_char_count == 0);
+    }
+
+    // Cyrillic unnatural consonant cluster guard ("brachii" -> "икфсршш" rejected, "агентство" valid)
+    assert(!Dict::is_valid_target(L"икфсршш", ru));
+    assert(Dict::is_valid_target(L"агентство", ru));
+
+    std::cout << "[PASS] Upstream 3.5.1 + v1.1.0 auto-convert pipeline (#15, #22, #34, #35, #41, #49, #51, #54, #59, lineTail)\n";
 }
 
 void test_keystroke_buffer() {
