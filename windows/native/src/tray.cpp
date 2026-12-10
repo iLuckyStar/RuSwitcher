@@ -8,6 +8,7 @@
 #include <shellapi.h>
 
 #include <string>
+#include <vector>
 
 namespace ruswitcher {
 namespace {
@@ -72,8 +73,9 @@ std::wstring layout_display_name(HKL hkl) {
 
 // Create a crisp, DPI-aware rounded language badge icon (EN = blue, РУ = crimson, Paused = grey).
 HICON create_badge_icon(const std::wstring& code, bool enabled, bool is_russian) noexcept {
-    const int size = GetSystemMetrics(SM_CXSMICON);
-    if (size <= 0 || size > 128) return nullptr;
+    // Render at least 32x32 so Windows 11 high-DPI taskbars never blur a 16x16 bitmap.
+    const int sys_size = GetSystemMetrics(SM_CXSMICON);
+    const int size = (sys_size >= 32 && sys_size <= 128) ? sys_size : 32;
 
     BITMAPV5HEADER bi{};
     bi.bV5Size = sizeof(bi);
@@ -125,7 +127,10 @@ HICON create_badge_icon(const std::wstring& code, bool enabled, bool is_russian)
     DrawTextW(mem, code.c_str(), static_cast<int>(code.size()), &rc,
               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    // Fix alpha channel: GDI leaves alpha = 0 on drawn pixels; set opaque for non-zero pixels.
+    // Flush batched GDI commands BEFORE reading DIB pixels!
+    GdiFlush();
+
+    // Set opaque alpha for every drawn pixel while preserving transparent corners.
     auto* px = static_cast<DWORD*>(bits);
     const int total = size * size;
     for (int i = 0; i < total; ++i) {
@@ -143,7 +148,10 @@ HICON create_badge_icon(const std::wstring& code, bool enabled, bool is_russian)
     SelectObject(mem, old_bmp);
     DeleteDC(mem);
 
-    HBITMAP mask_bmp = CreateBitmap(size, size, 1, 1, nullptr);
+    // Explicitly zero-initialized 1-bpp AND mask so no pixel is spuriously masked out.
+    const int mask_stride = ((size + 15) / 16) * 2;
+    std::vector<BYTE> mask_zeros(static_cast<std::size_t>(mask_stride) * static_cast<std::size_t>(size), 0);
+    HBITMAP mask_bmp = CreateBitmap(size, size, 1, 1, mask_zeros.data());
     ICONINFO ii{};
     ii.fIcon = TRUE;
     ii.hbmMask = mask_bmp;
@@ -447,7 +455,7 @@ struct Tray::Impl {
             update_indicator(true);
         } else if (id == kCommandAbout) {
             MessageBoxW(nullptr,
-                        L"RuSwitcher для Windows v1.0.0 (Native x64 C++20)\n\n"
+                        L"RuSwitcher для Windows v1.0.1 (Native x64 C++20)\n\n"
                         L"Паритет с RuSwitcher macOS 3.5.1 + конвертация на лету (PR #52):\n"
                         L"• Встроенные офлайн-словари: 30 000 EN + 50 000 RU слов + Windows SpellCheck.\n"
                         L"• Конвертация на лету (на 3-й букве) без ложных срабатываний и с откатом Undo.\n"
@@ -489,6 +497,11 @@ Tray::~Tray() { delete impl_; }
 bool Tray::show() noexcept { return impl_->add(); }
 void Tray::update_indicator() noexcept { impl_->update_indicator(); }
 
+void Tray::open_settings() noexcept {
+    SettingsDialog::show(impl_->window, impl_->instance, impl_->engine, impl_->settings);
+    impl_->update_indicator(true);
+}
+
 bool Tray::handle(UINT message, WPARAM wparam, LPARAM lparam, LRESULT& result) noexcept {
     if (message == impl_->taskbar_created) {
         impl_->visible = false;
@@ -498,8 +511,10 @@ bool Tray::handle(UINT message, WPARAM wparam, LPARAM lparam, LRESULT& result) n
     }
     if (message == kTrayMessage) {
         const UINT event = LOWORD(lparam);
-        if (event == WM_CONTEXTMENU || event == WM_RBUTTONUP || event == WM_LBUTTONUP)
+        if (event == WM_CONTEXTMENU || event == WM_RBUTTONUP || event == WM_LBUTTONUP ||
+            event == NIN_SELECT || event == NIN_KEYSELECT) {
             impl_->show_menu();
+        }
         result = 0;
         return true;
     }

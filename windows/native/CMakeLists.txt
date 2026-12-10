@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
 project(RuSwitcherNative LANGUAGES CXX)
 
-set(RUSWITCHER_VERSION "1.0.0" CACHE STRING "Display version embedded in RuSwitcher.exe")
-set(RUSWITCHER_VERSION_NUMERIC "1.0.0.0" CACHE STRING "Four-part numeric Windows version")
+set(RUSWITCHER_VERSION "1.0.1" CACHE STRING "Display version embedded in RuSwitcher.exe")
+set(RUSWITCHER_VERSION_NUMERIC "1.0.1.0" CACHE STRING "Four-part numeric Windows version")
 
 if(NOT RUSWITCHER_VERSION_NUMERIC MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$")
     message(FATAL_ERROR "RUSWITCHER_VERSION_NUMERIC must contain four numeric components")

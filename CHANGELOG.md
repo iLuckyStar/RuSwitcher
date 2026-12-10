@@ -7,6 +7,15 @@ RuSwitcher is an open-source, lightweight, keyboard layout switcher and auto-cor
 
 ---
 
+## [1.0.1] — 2026-12-10
+
+### Tray Icon & Settings UX Hotfix
+- **Fixed Left-Click on Windows 11 Tray Icon (`NOTIFYICON_VERSION_4`):** Handled `NIN_SELECT` and `NIN_KEYSELECT` alongside `WM_CONTEXTMENU` / `WM_RBUTTONUP` / `WM_LBUTTONUP` so both left- and right-clicking the tray icon reliably opens the menu.
+- **Hardened High-DPI Dynamic Tray Badge (`create_badge_icon`):** Added `GdiFlush()` before alpha-channel fixup, zero-initialized 1-bpp icon mask, and crisp 32×32 minimum rendering for high-DPI Windows 11 taskbars.
+- **Re-Launch Opens Settings Window:** Launching `RuSwitcher.exe` while already running signals the active instance (`kShowSettingsMessage`) to open the Settings dialog directly instead of exiting silently.
+
+---
+
 ## [1.0.0] — 2026-12-10
 
 ### Major Stability, Accuracy & Feature Release (Native x64 C++20)

@@ -1,4 +1,4 @@
-# RuSwitcher for Windows v1.0.0 (Native x64 / ARM64)
+# RuSwitcher for Windows v1.0.1 (Native x64 / ARM64)
 
 <p align="center">
   <img src="windows/native/assets/RuSwitcher.ico" width="128" alt="RuSwitcher Windows Icon">
@@ -23,9 +23,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/iLuckyStar/RuSwitcher/releases/download/win-v1.0.0/RuSwitcher-1.0.0-native-x64.exe"><b>⬇️ Скачать RuSwitcher.exe (v1.0.0 x64, 677 КБ)</b></a>
+  <a href="https://github.com/iLuckyStar/RuSwitcher/releases/download/win-v1.0.1/RuSwitcher-1.0.1-native-x64.exe"><b>⬇️ Скачать RuSwitcher.exe (v1.0.1 x64, 677 КБ)</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/iLuckyStar/RuSwitcher/releases/download/win-v1.0.0/RuSwitcher-1.0.0-native-x64.zip"><b>📦 Скачать ZIP-архив (338 КБ)</b></a>
+  <a href="https://github.com/iLuckyStar/RuSwitcher/releases/download/win-v1.0.1/RuSwitcher-1.0.1-native-x64.zip"><b>📦 Скачать ZIP-архив (338 КБ)</b></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/iLuckyStar/RuSwitcher/releases">Все релизы</a>
 </p>

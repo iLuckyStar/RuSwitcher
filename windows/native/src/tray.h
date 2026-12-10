@@ -17,6 +17,7 @@ public:
 
     bool show() noexcept;
     void update_indicator() noexcept;
+    void open_settings() noexcept;
     bool handle(UINT message, WPARAM wparam, LPARAM lparam, LRESULT& result) noexcept;
 
 private:

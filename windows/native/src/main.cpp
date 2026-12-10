@@ -16,11 +16,17 @@ constexpr UINT kCaseMessage = WM_APP + 5;
 constexpr UINT kLineMessage = WM_APP + 6;
 constexpr UINT kInstantMessage = WM_APP + 7;
 constexpr UINT kInputMessage = WM_APP + 8;
+constexpr UINT kShowSettingsMessage = WM_APP + 9;
+constexpr wchar_t kMessageWindowClass[] = L"RuSwitcher.Native.MessageWindow";
 
 ruswitcher::Engine* g_engine{};
 ruswitcher::Tray* g_tray{};
 
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) noexcept {
+    if (message == kShowSettingsMessage && g_tray) {
+        g_tray->open_settings();
+        return 0;
+    }
     if (message == kInputMessage && g_engine) {
         g_engine->drain_input();
         return 0;
@@ -72,24 +78,26 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     HANDLE single_instance = CreateMutexW(nullptr, TRUE, L"Local\\RuSwitcher");
     if (!single_instance || GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (HWND existing = FindWindowW(kMessageWindowClass, nullptr)) {
+            PostMessageW(existing, kShowSettingsMessage, 0, 0);
+        }
         if (single_instance) CloseHandle(single_instance);
         return 0;
     }
 
     const HRESULT com = OleInitialize(nullptr);
 
-    const wchar_t class_name[] = L"RuSwitcher.Native.MessageWindow";
     WNDCLASSW window_class{};
     window_class.lpfnWndProc = window_proc;
     window_class.hInstance = instance;
-    window_class.lpszClassName = class_name;
+    window_class.lpszClassName = kMessageWindowClass;
     if (!RegisterClassW(&window_class)) {
         if (SUCCEEDED(com)) OleUninitialize();
         CloseHandle(single_instance);
         return 1;
     }
 
-    const HWND window = CreateWindowExW(WS_EX_TOOLWINDOW, class_name, L"RuSwitcher", WS_POPUP,
+    const HWND window = CreateWindowExW(WS_EX_TOOLWINDOW, kMessageWindowClass, L"RuSwitcher", WS_POPUP,
                                         0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
     if (!window) {
         if (SUCCEEDED(com)) OleUninitialize();
