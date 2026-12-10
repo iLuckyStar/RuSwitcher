@@ -1,16 +1,18 @@
 name: windows-build
 
-# Builds and tests the native Windows version (x64 and ARM64) on a real Windows runner.
+# Builds and tests the native Windows x64 and ARM64 binaries on a real Windows runner.
 on:
   push:
     branches: [wip/windows, windows-port, main]
     paths:
       - 'windows/native/**'
+      - 'dicts/**'
       - 'scripts/check_windows_binary_size.ps1'
       - '.github/workflows/windows-build.yml'
   pull_request:
     paths:
       - 'windows/native/**'
+      - 'dicts/**'
       - 'scripts/check_windows_binary_size.ps1'
   workflow_dispatch:
 
@@ -23,6 +25,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify offline dictionary tables are fresh
+        if: matrix.architecture == 'x64'
+        run: python windows/native/tools/generate_instant_tables.py --check
+
       - name: Configure native target (${{ matrix.architecture }})
         run: cmake -S windows/native -B build/native-${{ matrix.architecture }} -A ${{ matrix.architecture }}
 
@@ -31,7 +37,13 @@ jobs:
 
       - name: Run native unit tests (x64)
         if: matrix.architecture == 'x64'
-        run: build/native-${{ matrix.architecture }}/Release/RuSwitcherNativeTests.exe
+        run: ctest --test-dir build/native-${{ matrix.architecture }} -C Release --output-on-failure --no-tests=error
+
+      - name: Verify held-out generalization and 80k precision budgets (x64)
+        if: matrix.architecture == 'x64'
+        run: |
+          python windows/native/tools/evaluate_instant.py --executable build/native-x64/Release/RuSwitcherInstantHoldoutEval.exe --partition both --summary --check
+          python windows/native/tools/evaluate_instant.py --executable build/native-x64/Release/RuSwitcherInstantTests.exe --partition all --summary --check
 
       - name: Enforce executable size budget
         shell: pwsh
@@ -44,5 +56,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: RuSwitcher-${{ matrix.architecture }}
-          path: build/native-${{ matrix.architecture }}/Release/RuSwitcher.exe
+          path: |
+            build/native-${{ matrix.architecture }}/Release/RuSwitcher.exe
+            windows/native/src/instant_tables.LICENSE
           if-no-files-found: error

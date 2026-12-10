@@ -72,6 +72,12 @@ jobs:
           Copy-Item build/native-x64/Release/RuSwitcher.exe "unsigned-apps/RuSwitcher-${{ steps.ver.outputs.version }}-win-x64.exe"
           Copy-Item build/native-arm64/Release/RuSwitcher.exe "unsigned-apps/RuSwitcher-${{ steps.ver.outputs.version }}-win-arm64.exe"
 
+      - name: Run isolated native regression tests (x64)
+        run: ctest --test-dir build/native-x64 -C Release --output-on-failure --no-tests=error
+
+      - name: Verify offline model regression budgets (x64)
+        run: python windows/native/tools/evaluate_instant.py --executable build/native-x64/Release/RuSwitcherInstantTests.exe --partition both --summary --check
+
       - name: Upload unsigned applications
         id: upload-unsigned-apps
         uses: actions/upload-artifact@v7
@@ -186,6 +192,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 360
     steps:
+      - uses: actions/checkout@v4
+
       - name: Sign x64 and ARM64 installers with SignPath
         id: sign-installers
         uses: signpath/github-action-submit-signing-request@v3
@@ -244,6 +252,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path assets | Out-Null
           Copy-Item signed-apps\*.exe assets\
           Copy-Item signed-installers\*.exe assets\
+          Copy-Item windows\native\src\instant_tables.LICENSE assets\RuSwitcher-instant-tables.LICENSE
           $lines = Get-ChildItem assets -File | Sort-Object Name | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$hash  $($_.Name)"

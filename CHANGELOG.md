@@ -7,6 +7,56 @@ RuSwitcher is an open-source, lightweight, keyboard layout switcher and auto-cor
 
 ---
 
+## [1.0.0] — 2026-12-10
+
+### Major Stability, Accuracy & Feature Release (Native x64 C++20)
+*Complete overhaul resolving all critical regressions, eliminating false positives, syncing upstream RuSwitcher **3.5.1 + PR #52**, and incorporating proven Windows engineering patterns from AURA Switcher, Mahou, and dotSwitcher.*
+
+#### Fixed (Core Viability & Windows Compatibility)
+- **Universal App Support Restored (Chrome, Telegram, VS Code, Word, Win11 Notepad, Terminals, UWP):**
+  - Removed the broken `Edit`/`RichEdit`-only wall and permanent `mutation_unresolved()` engine deadlock.
+  - Restored selection conversion, Punto Switcher phrase/line conversion, change-case, `FixTwoCaps`, `FixNumbers`, `Backspace` buffer editing, and `Undo` across **all** Windows applications.
+- **Keystroke Buffering During Replacement (`holdKeys` / `releaseKeys` + High-Res Timer):**
+  - Physical keystrokes pressed during the 15–45 ms replacement window are safely queued in the `TIME_CRITICAL` hook thread (with a 450 ms safety fuse) and replayed in exact order, eliminating garbled fast typing.
+  - Added `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` pacing for Windows 11 Notepad (WinUI + TSF) so `VK_PACKET` bursts never turn into spaces or reorder behind Backspaces.
+- **Multi-Stage Universal Layout Switching (`switch_layout`):**
+  - Resolves UWP `ApplicationFrameHost` → `CoreWindow` focus threads and falls back cleanly when `GUITHREADINFO::hwndFocus` is null (Windows Terminal, ConHost, Electron).
+  - Escalates cleanly: `PostMessageW(WM_INPUTLANGCHANGEREQUEST)` → `AttachThreadInput + ActivateKeyboardLayout` → Windows configured layout toggle chord (`HKCU\Keyboard Layout\Toggle\Hotkey`) for stubborn console windows.
+- **Non-Blocking Fail-Open UIA Protection (`input_safety.cpp`):**
+  - Password managers (`1Password`, `Bitwarden`, `KeePass`, `KeePassXC`, `Enpass`, `Dashlane`, `LastPass`, `NordPass`) and `ES_PASSWORD` controls remain strictly blocked synchronously with zero latency.
+  - Async UIA `IsPassword` worker no longer falsely blocks normal apps on timeout or cross-process focus.
+  - Auto-convert & instant-convert are cleanly disabled by default in terminals, code editors (opt-in toggle added), remote desktop sessions, and fullscreen games, while manual triggers & layout switching work everywhere.
+- **Clipboard Snapshot & Restore Fixed (`clipboard.cpp`):**
+  - Skips non-memory GDI formats (`CF_BITMAP`, `CF_ENHMETAFILE`) instead of aborting snapshot capture, preserving `CF_DIB`/`CF_DIBV5` images, `CF_HDROP` files, HTML/RTF, and Unicode text.
+  - Removed bogus `GetClipboardOwner() == target.thread` restriction that broke Chromium, Electron, and Office selection copy.
+  - Enforced strict terminal `Ctrl+C` (`SIGINT`) guard.
+- **Double-Tap Hold-Time Guard & Word-End Enter/Tab Hold-and-Replay:**
+  - Holding Ctrl/Shift/Alt longer than 350 ms no longer registers as a tap (upstream `bf0f63f`).
+  - `Enter` / `Tab` word-end auto-conversion uses safe hold-and-replay so chat apps and forms receive the corrected word before submission.
+
+#### Upgraded (Accuracy & Zero-Annoyance Detection — Upstream 3.5.1 + PR #52)
+- **Embedded Offline 80k Frequency Dictionaries (`freq_dict.cpp`):**
+  - Compact front-coded 30,000 EN + 50,000 RU word packs + exact start-anchored trigram bitsets (~330 KB, total `RuSwitcher.exe` ~677 KB, 100% offline).
+- **Fixed Windows `ISpellChecker` False-Positive Quirks (`dict.cpp`):**
+  - Enforced script verification (`matches_tag_script`) and gibberish self-test before trusting Windows `ISpellChecker` (blocking `ru-RU` from accepting Latin tokens like `ssh`/`git`/`f[[f[f` and `en-US` from splitting `k.lb`/`dc\``).
+  - Added proper noun support (`Яндекс`, `Авито`, `Москва`) and automatic offline fallback to `FreqDict`.
+- **Full Upstream 3.5.1 Auto-Convert Pipeline (`text_fixes.cpp`):**
+  - `is_word_shape` (#54: blocks `аххаха` → `f[[f[f`), trailing punctuation & ambiguity walk (#15/#35: converts `k.lb` → `люди`, `dc\`` → `всё`, `pyf.` → `знаю`, `ghbdtn,` → `привет,`, skips ambiguous `levf.`), Russian-PC punctuation habits (#41: `ntcn/` → `тест.`, `ntcn?` → `тест,`, `ntcn^` → `тест:`), two-caps judged by layout image (#49: `NT,z` → `Тебя`, keeps `GHz`), apostrophe/hyphen (#51: `вщтэе` → `don't`, `xnj-nj` → `что-то`), collision-closed `ShortWords`, smart selection conversion, and built-in dev/slang vetoes.
+- **Exact Instant Conversion v2 (Upstream PR #52 Architecture):**
+  - Replaced Bloom filters with exact sorted `FreqDict::has_prefix()` + trigram consensus.
+  - Supports Russian punctuation-key letters (`х/ъ/ж/э/б/ю/ё`) while blocking prose abbreviations (`e.g`, `i.e`, `a,b`, `don't`), acronyms, camelCase, repeats/laughter, and developer prefixes.
+  - **Verified Benchmarks:** **0.000% false switches** on all 80,000 corpus words (0.04–0.07% on held-out unseen test partition), **96.53% EN** and **96.80% RU** mistyped recall at ~3.25 letters, with phrase-tail retroactive fix (`dj gfitn` → `во пашет`) and full `Undo` support.
+
+#### Added (UX, Control & Polish)
+- **Live DPI-Aware Tray Layout Badge (`EN` / `РУ`)** with dynamic tooltip and optional toggle.
+- **1-Click Contextual Exclusions in Tray Menu:** *"Не авто-конвертировать в `<app.exe>`"* and *"Добавить «`<word>`» в исключения"*.
+- **Undo Session Auto-Learning:** Undoing an auto-conversion immediately suppresses re-conversion of that word for the session.
+- **User Exceptions UI & Persistence:** Full `NeverConvert` and `ExcludedApps` (`REG_MULTI_SZ`) editing in Settings Dialog plus hotkey conflict detection.
+- **Opt-In Rotating UTF-8 Diagnostic Log** (512 KB cap, off by default in Release).
+- **Removed Legacy `.NET` Source Tree:** Purged obsolete `windows/src/RuSwitcher.Win` and `windows/tests/RuSwitcher.Win.Tests`.
+
+---
+
 ## [0.10.0-beta.3] — 2026-10-07
 
 ### 🖥️ Console & Terminal Compatibility Fix (PowerShell, CMD, Windows Terminal)

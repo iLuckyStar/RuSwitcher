@@ -1,6 +1,6 @@
 {
-  "version": "0.10.0-beta.3",
-  "url": "https://github.com/iLuckyStar/RuSwitcher/releases/tag/win-v0.10.0-beta.3",
-  "notes": "Console and terminal compatibility fix: restores reliable layout switching and manual conversion in PowerShell, CMD, and Windows Terminal via dynamic AttachThreadInput and decoupled process safety.",
-  "sha256": "86722ff8097ce350bfb04a11145d625bb75be8432ad3d66088c4b1385e8f1f8c"
+  "sha256": "5c81f80316f16646a59ffaa00292dd0c638e5de0571276f3a3d38a0a37845882",
+  "notes": "v1.0.0 Native x64/ARM64: offline 80k EN/RU dictionaries, upstream RuSwitcher 3.5.1 + PR #52 exact instant switch, holdKeys Win11 Notepad/TSF stability, universal browser/terminal/UWP layout switching, clipboard GDI preservation, live EN/RU tray badge, 1-click exclusions & undo auto-learning.",
+  "url": "https://github.com/iLuckyStar/RuSwitcher/releases/tag/win-v1.0.0",
+  "version": "1.0.0"
 }

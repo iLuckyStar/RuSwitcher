@@ -1,57 +1,34 @@
-# Native Windows target (x64 / ARM64)
+# RuSwitcher Native Windows Engine (C++20, x64 / ARM64)
 
-This is the official production Windows target. Built in modern C++20 using the Win32 API with static linking (`/MT`) and zero external runtime dependencies. The legacy .NET/C# prototype has been completely migrated and decommissioned.
+Official production Windows target built in pure modern C++20 against Win32 system libraries only (`/MT`, zero external runtime dependencies).
 
-Hard constraints:
+## Architecture Overview
 
-- fully standalone `RuSwitcher.exe`; no .NET, Electron or bundled runtime;
-- x64 and ARM64;
-- release executable budget: **5 MiB maximum**, preferred 1–2 MiB;
-- Windows system DLLs only (`user32`, `ole32`, `uiautomationcore`, etc.);
-- application names never control conversion behaviour;
-- protected/password fields are capability-detected before copy, deletion or injection.
+| Module | Responsibility |
+| :--- | :--- |
+| `src/main.cpp` | Single-instance mutex (`Local\RuSwitcher`), COM/OLE init, startup dictionary warmup (`Dict::warm_up`), message loop & indicator timer. |
+| `src/engine.h/.cpp` | `TIME_CRITICAL` low-level hook thread (`WH_KEYBOARD_LL`, `WH_MOUSE_LL`, `EVENT_SYSTEM_FOREGROUND`), `holdKeys`/`releaseKeys` input queue with 450 ms safety fuse, double-tap hold-time guard (`<= 350 ms`), multi-stage `switch_layout()` (Win32 / UWP / PowerShell / CMD / Windows Terminal), universal text replacement with Win11 Notepad TSF pacing, Word/Phrase/SystemLine conversion, Undo + session auto-learning. |
+| `src/input_safety.h/.cpp` | Synchronous zero-latency protection for password managers and `ES_PASSWORD`, non-blocking async UIA `IsPassword` worker (fails open on unavailable/cross-process UIA so normal apps never lock up), UWP `ApplicationFrameHost` → `CoreWindow` resolution, fullscreen game detection, terminal/IDE/RDP policies, high-resolution waitable timer (`sleep_precise_ms`). |
+| `src/clipboard.h/.cpp` | Multi-format Win32 clipboard snapshot & delayed restore (`CF_UNICODETEXT`, `CF_DIB`/`CF_DIBV5`, `CF_HDROP`, HTML/RTF), gracefully skipping non-memory GDI handle formats (`CF_BITMAP`, `CF_ENHMETAFILE`), with terminal `Ctrl+C` (`SIGINT`) safety guard. |
+| `src/freq_dict.h/.cpp` | Compact front-coded offline 30k EN + 50k RU frequency dictionaries (`freq_packs_data.h`, ~330 KB) and start-anchored trigram bitsets (~7.3 KB) with $O(\log N)$ binary search `contains()` and `has_prefix()`. |
+| `src/dict.h/.cpp` | Script-guarded Windows Spell Checking COM API (`ISpellCheckerFactory`) with gibberish self-test (`dictionary_works`), proper-noun lookup (`Яндекс`, `Авито`), brand targets (`brand_words.h`), and automatic offline fallback to `FreqDict`. |
+| `src/text_fixes.h/.cpp` | Full upstream RuSwitcher 3.5.1 parity: `is_word_shape` (#54), trailing punctuation & ambiguity walk (#15/#35/#41), collision-closed `ShortWords`, two-caps judged by layout image (#49), apostrophe/hyphen (#51), number punctuation (`1ю8` → `1.8`), Unicode `next_case`, bidirectional & smart selection conversion. |
+| `src/instant_switch.h/.cpp` | Upstream PR #52 dual-model instant classifier built on exact `FreqDict::has_prefix()` + `FreqDict::grams_allow()` (zero Bloom false positives), supporting Russian letters on punctuation keys (`х/ъ/ж/э/б/ю/ё`), with vetoes for acronyms, camelCase, repeats/laughter, and developer prefixes. |
+| `src/settings.h/.cpp` & `src/settings_dialog.cpp` | Registry persistence (`HKCU\Software\RuSwitcher`), `NeverConvert` / `ExcludedApps` (`REG_MULTI_SZ`), hotkey conflict checking, pure Win32 GUI dialog. |
+| `src/tray.h/.cpp` | Dynamic DPI-aware `EN` / `РУ` tray badge icon, contextual 1-click app/word exclusion menu actions, full quick-toggle menu. |
 
-Build on a Visual Studio Windows runner:
+## Build & Verification
 
 ```powershell
-cmake -S windows/native -B build/native -A x64
-cmake --build build/native --config Release
-pwsh scripts/check_windows_binary_size.ps1 build/native/Release/RuSwitcher.exe
+cmake -S windows/native -B windows/native/build -A x64
+cmake --build windows/native/build --config Release
+ctest --test-dir windows/native/build -C Release --output-on-failure --no-tests=error
+python windows/native/tools/generate_instant_tables.py --check
+python windows/native/tools/evaluate_instant.py --executable windows/native/build/Release/RuSwitcherInstantHoldoutEval.exe --partition both --check
+python windows/native/tools/evaluate_instant.py --executable windows/native/build/Release/RuSwitcherInstantTests.exe --partition all --check
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/check_windows_binary_size.ps1 windows/native/build/Release/RuSwitcher.exe -MaximumMiB 5
 ```
 
-The native target is fully verified for word, phrase/line (Punto Switcher parity), selection, whole-line,
-clipboard restoration, caret/mouse invalidation, multiline and protected-field scenarios.
+## Corpus License
 
-## Migration status
-
-Verified locally on Windows ARM64 with real input events:
-
-- standalone ARM64 and x64 release builds;
-- double-Ctrl conversion of the buffered last word (`ghbdtn` to `привет`);
-- repeated-trigger undo (`привет` back to `ghbdtn`);
-- standard password fields are detected and left unchanged;
-- Backspace is mirrored in the typed-word buffer;
-- caret movement, mouse clicks, shortcuts and focus/window changes invalidate stale text;
-- universal selected-text conversion, including multiline CRLF text;
-- exact clipboard restoration, including custom binary formats;
-- whole-current-line conversion independent of the foreground application;
-- native tray UI with pause/resume, layout pair selection and launch-at-sign-in;
-- embedded icon and Windows version metadata;
-- the executable imports Windows system DLLs only;
-- **macOS 3.5.0b Parity Features:**
-  - 154 curated tech/AI brand recognition targets (`brand_words.h`);
-  - Two-caps correction (`ПРивет` $\to$ `Привет`, `TWo` $\to$ `Two`);
-  - Number punctuation fix (`1ю8` $\to$ `1.8`, `5б2` $\to$ `5,2`);
-  - Change-case cycling (`lower` $\to$ `UPPER` $\to$ `Title` $\to$ `lower`);
-  - Word-End Pipeline triggering on Space, Enter, and Tab;
-  - Windows Spell Checking COM API integration (`ISpellCheckerFactory`);
-  - Interactive Tray context menu toggles for all text fixes and auto-conversion;
-  - Automated pure-logic native test suite (`RuSwitcherNativeTests.exe`);
-- **Punto Switcher Factory Parity:**
-  - Continuous keystroke buffer (`KeystrokeBuffer`) tracking multi-word phrases;
-  - Hotkey conversion targets the exact typed phrase (`BufferedLine`) without destructive line erasure;
-  - Dynamic backward word reconstruction on Backspace (`rebuild_current_word`);
-  - 3-scope conversion: Word, Phrase, and System Line.
-
-The native executable is ultra-compact (~247 KB for x64), has zero third-party runtime dependencies, is statically compiled (`/MT`) for x64 and ARM64. Run `scripts/check_windows_binary_size.ps1` for every release build.
-
+Offline frequency dictionaries are derived from [FrequencyWords](https://github.com/hermitdave/FrequencyWords) (CC BY-SA 4.0); attribution is included in `src/instant_tables.LICENSE` and distributed alongside release builds. Source code is MIT-licensed.

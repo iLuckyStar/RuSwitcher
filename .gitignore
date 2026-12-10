@@ -22,6 +22,8 @@ release-assets/
 
 # C++ native build
 build/
+windows/native/build-arm64/
+windows/native/tools/__pycache__/
 
 # Внутренние заметки, дизайн-спеки, маркетинг — держим локально, в публичный репо не кладём.
 docs/
