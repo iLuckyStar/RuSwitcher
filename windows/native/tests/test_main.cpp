@@ -274,6 +274,35 @@ void test_upstream_351_auto_convert_pipeline() {
         assert(p2.should_convert && p2.replacement == L"что-то");
     }
 
+    // Upstream #64 (v3.6.1c): hyphenated words auto-conversion & false-positive guards
+    {
+        // Should convert
+        auto h1 = plan_auto_convert(L"xnj-nj", L"что-то", en, ru, false);
+        assert(h1.should_convert && h1.replacement == L"что-то");
+        auto h2 = plan_auto_convert(L"gj-heccrb", L"по-русски", en, ru, false);
+        assert(h2.should_convert && h2.replacement == L"по-русски");
+        auto h3 = plan_auto_convert(L"bp-pf", L"из-за", en, ru, false);
+        assert(h3.should_convert && h3.replacement == L"из-за");
+        auto h4 = plan_auto_convert(L"dc`-nfrb", L"всё-таки", en, ru, false);
+        assert(h4.should_convert && h4.replacement == L"всё-таки");
+        auto h5 = plan_auto_convert(L"rnj-yb,elm", L"кто-нибудь", en, ru, false);
+        assert(h5.should_convert && h5.replacement == L"кто-нибудь");
+        auto h6 = plan_auto_convert(L"dj-gthds[", L"во-первых", en, ru, false);
+        assert(h6.should_convert && h6.replacement == L"во-первых");
+        auto h7 = plan_auto_convert(L"dj-dnjhs[", L"во-вторых", en, ru, false);
+        assert(h7.should_convert && h7.replacement == L"во-вторых");
+
+        // Should NOT convert
+        assert(!plan_auto_convert(L"hey-ey", L"руч-уч", en, ru, false).should_convert);
+        assert(!plan_auto_convert(L"bu-but", L"иг-иге", en, ru, false).should_convert);
+        assert(!plan_auto_convert(L"well-known", L"цудд-лтщцт", en, ru, false).should_convert);
+        assert(!plan_auto_convert(L"д-е-н-ь-г-и", L"l-t-y-m-u-b", ru, en, false).should_convert);
+        assert(!plan_auto_convert(L"шу-шу-шу", L"ie-ie-ie", ru, en, false).should_convert);
+        assert(!plan_auto_convert(L"-v", L"-м", en, ru, false).should_convert);
+        assert(!plan_auto_convert(L"--help", L"--рудз", en, ru, false).should_convert);
+        assert(!plan_auto_convert(L"a--b", L"ф--и", en, ru, false).should_convert);
+    }
+
     // Upstream e571e8d: proper nouns known only capitalized ("zyltrc" -> "яндекс")
     {
         auto p = plan_auto_convert(L"zyltrc", L"яндекс", en, ru, false);
@@ -326,7 +355,17 @@ void test_upstream_351_auto_convert_pipeline() {
     assert(!Dict::is_valid_target(L"икфсршш", ru));
     assert(Dict::is_valid_target(L"агентство", ru));
 
-    std::cout << "[PASS] Upstream 3.5.1 + v1.1.0 auto-convert pipeline (#15, #22, #34, #35, #41, #49, #51, #54, #59, lineTail)\n";
+    std::cout << "[PASS] Upstream 3.5.1/3.6.x + v1.2.0 auto-convert pipeline (#15, #22, #34, #35, #41, #49, #51, #54, #59, #64, lineTail)\n";
+}
+
+void test_blind_dictionary() {
+    const HKL en = reinterpret_cast<HKL>(static_cast<ULONG_PTR>(0x04090409));
+    const HKL ru = reinterpret_cast<HKL>(static_cast<ULONG_PTR>(0x04190419));
+    const HKL he = reinterpret_cast<HKL>(static_cast<ULONG_PTR>(0x040D040D));
+    assert(!Dict::is_blind_dictionary(en));
+    assert(!Dict::is_blind_dictionary(ru));
+    assert(Dict::is_blind_dictionary(he));
+    std::cout << "[PASS] Generalized blind-dictionary detection (#42)\n";
 }
 
 void test_keystroke_buffer() {
@@ -435,10 +474,11 @@ void test_settings_validation() {
 
 int main() {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    std::cout << "Running RuSwitcher Native v1.0.0 unit tests...\n";
+    std::cout << "Running RuSwitcher Native v1.2.0 unit tests...\n";
     test_brand_words();
     test_freq_dict();
     test_windows_spellchecker_guards();
+    test_blind_dictionary();
     test_two_caps();
     test_next_case();
     test_fix_number();

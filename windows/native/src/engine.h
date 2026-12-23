@@ -36,6 +36,8 @@ public:
     void remember_foreground() noexcept;
     void clear_session_exceptions() noexcept;
     std::size_t session_exceptions_count() const noexcept;
+    void reinstall_hooks() noexcept;
+    bool is_typing_idle(ULONGLONG min_idle_ms) const noexcept;
 
     std::wstring last_foreground_process() const;
     std::wstring last_auto_word() const;

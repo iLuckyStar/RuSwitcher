@@ -29,6 +29,11 @@ public:
     // Target-side check (upstream 3.5.1 parity): BrandWords + FreqDict (30k EN / 50k RU)
     // + strict dictionary or proper noun.
     static bool is_valid_target(std::wstring_view lower_word, HKL layout) noexcept;
+
+    // Upstream 3.6.0 (#42): true for Hebrew and any layout whose Windows ISpellChecker accepts
+    // gibberish typed in that layout (e.g. Greek, Polish, Czech, Hungarian, Romanian packs).
+    // Offline FreqDict-backed languages (EN/RU) and unlisted languages return false.
+    static bool is_blind_dictionary(HKL layout) noexcept;
 };
 
 }  // namespace ruswitcher

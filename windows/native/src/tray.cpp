@@ -61,6 +61,11 @@ std::wstring layout_short_code(HKL hkl) {
     if (lang == LANG_FRENCH) return L"FR";
     if (lang == LANG_SPANISH) return L"ES";
     if (lang == LANG_HEBREW) return L"HE";
+    if (lang == LANG_GREEK) return L"ΕΛ";
+    if (lang == LANG_POLISH) return L"PL";
+    if (lang == LANG_CZECH) return L"CS";
+    if (lang == LANG_HUNGARIAN) return L"HU";
+    if (lang == LANG_ROMANIAN) return L"RO";
     return L"RS";
 }
 
@@ -71,6 +76,11 @@ std::wstring layout_display_name(HKL hkl) {
     if (lang == LANG_UKRAINIAN) return L"Українська (УК)";
     if (lang == LANG_BELARUSIAN) return L"Беларуская (БЕ)";
     if (lang == LANG_HEBREW) return L"עברית";
+    if (lang == LANG_GREEK) return L"Ελληνικά (ΕΛ)";
+    if (lang == LANG_POLISH) return L"Polski (PL)";
+    if (lang == LANG_CZECH) return L"Čeština (CS)";
+    if (lang == LANG_HUNGARIAN) return L"Magyar (HU)";
+    if (lang == LANG_ROMANIAN) return L"Română (RO)";
     return L"Активная";
 }
 
@@ -520,14 +530,15 @@ struct Tray::Impl {
             update_indicator(true);
         } else if (id == kCommandAbout) {
             MessageBoxW(nullptr,
-                        L"RuSwitcher для Windows v1.1.0 (Native x64 C++20)\n\n"
-                        L"Паритет с RuSwitcher macOS 3.5.1 + конвертация на лету (PR #52) + защита AURA:\n"
+                        L"RuSwitcher для Windows v1.2.0 (Native x64 C++20)\n\n"
+                        L"Паритет с RuSwitcher macOS 3.6.0 / 3.6.1d + PR #52 + защита AURA:\n"
                         L"• Офлайн-словари 30 000 EN + 50 000 RU + 200 000+ слов Windows SpellCheck.\n"
+                        L"• Слова через дефис («xnj-nj» → «что-то», «gj-heccrb» → «по-русски», #64).\n"
+                        L"• Детектор слепых словарей (греческий, польский, чешский, венгерский, иврит, #42).\n"
+                        L"• Авто-восстановление хука клавиатуры после сна и разблокировки сессии (3.6.1d).\n"
                         L"• Конвертация на лету без ложных срабатываний («вуз», «dto», «ctrl», «nft», «tldr»).\n"
                         L"• Режим hands-off при правке текста, защита адресной строки Chrome/Edge (#47).\n"
-                        L"• Защита IDE и встроенных терминалов xterm.js от ложного копирования строки.\n"
-                        L"• Невидимая работа с буфером обмена (без засорения истории Win+V, #44).\n"
-                        L"• Слэш-команды («.сщьзфсе» → «/compact»), хвост фразы («z yt vjue» → «я не могу»).\n\n"
+                        L"• Защита IDE и терминалов xterm.js, невидимый буфер обмена (Win+V, #44).\n\n"
                         L"Автор macOS-версии: Rashid Sayfutdinov (@rashn | ruswitcher.app)\n"
                         L"Windows Native Edition: @iLuckyStar",
                         L"О программе RuSwitcher", MB_OK | MB_ICONINFORMATION);

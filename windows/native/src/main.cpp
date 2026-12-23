@@ -1,6 +1,7 @@
 #include <objbase.h>
 #include <ole2.h>
 #include <windows.h>
+#include <wtsapi32.h>
 
 #include "diagnostics.h"
 #include "dict.h"
@@ -18,6 +19,7 @@ constexpr UINT kInstantMessage = WM_APP + 7;
 constexpr UINT kInputMessage = WM_APP + 8;
 constexpr UINT kShowSettingsMessage = WM_APP + 9;
 constexpr UINT kEmptyCheckMessage = WM_APP + 10;
+constexpr UINT_PTR kHookRecoveryTimerId = 2;
 constexpr wchar_t kMessageWindowClass[] = L"RuSwitcher.Native.MessageWindow";
 
 ruswitcher::Engine* g_engine{};
@@ -61,7 +63,27 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         g_engine->on_empty_check(static_cast<std::uint64_t>(wparam));
         return 0;
     }
+    if (message == WM_POWERBROADCAST) {
+        if (wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND) {
+            SetTimer(window, kHookRecoveryTimerId, 1500, nullptr);
+        }
+        return TRUE;
+    }
+    if (message == WM_WTSSESSION_CHANGE) {
+        if (wparam == WTS_SESSION_UNLOCK) {
+            SetTimer(window, kHookRecoveryTimerId, 1500, nullptr);
+        }
+        return 0;
+    }
     if (message == WM_TIMER) {
+        if (wparam == kHookRecoveryTimerId) {
+            if (g_engine && g_engine->is_typing_idle(500)) {
+                KillTimer(window, kHookRecoveryTimerId);
+                g_engine->reinstall_hooks();
+                if (g_tray) g_tray->update_indicator();
+            }
+            return 0;
+        }
         if (g_engine) {
             g_engine->refresh_hotkeys();
             g_engine->poll_deferred();
@@ -117,7 +139,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     ruswitcher::Settings settings;
     // Warm up offline 80k frequency dictionaries and Windows SpellChecker before first keystroke.
     ruswitcher::Dict::warm_up();
-    ruswitcher::log_event(L"startup: RuSwitcher v1.1.0 initialized");
+    ruswitcher::log_event(L"startup: RuSwitcher v1.2.0 initialized");
+
+    const BOOL session_notif = WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION);
 
     ruswitcher::Engine engine(window, &settings);
     engine.set_enabled(settings.enabled());
@@ -127,6 +151,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         MessageBoxW(nullptr, L"RuSwitcher не смог установить системные хуки ввода.", L"RuSwitcher",
                     MB_OK | MB_ICONERROR);
         g_engine = nullptr;
+        if (session_notif) WTSUnRegisterSessionNotification(window);
         DestroyWindow(window);
         if (SUCCEEDED(com)) OleUninitialize();
         CloseHandle(single_instance);
@@ -140,6 +165,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                     MB_OK | MB_ICONERROR);
         g_tray = nullptr;
         g_engine = nullptr;
+        if (session_notif) WTSUnRegisterSessionNotification(window);
         DestroyWindow(window);
         if (SUCCEEDED(com)) OleUninitialize();
         CloseHandle(single_instance);
@@ -154,8 +180,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
 
     KillTimer(window, 1);
+    KillTimer(window, kHookRecoveryTimerId);
     g_tray = nullptr;
     g_engine = nullptr;
+    if (session_notif) WTSUnRegisterSessionNotification(window);
     DestroyWindow(window);
     if (SUCCEEDED(com)) OleUninitialize();
     ReleaseMutex(single_instance);

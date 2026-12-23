@@ -1,4 +1,4 @@
-# RuSwitcher for Windows v1.1.0 (Native x64 / ARM64)
+# RuSwitcher for Windows v1.2.0 (Native x64 / ARM64)
 
 <p align="center">
   <img src="windows/native/assets/RuSwitcher.ico" width="128" alt="RuSwitcher Windows Icon">
@@ -13,7 +13,7 @@
   <a href="https://github.com/iLuckyStar/RuSwitcher/releases/latest"><img src="https://img.shields.io/github/v/release/iLuckyStar/RuSwitcher?style=flat-square&label=Windows%20Release" alt="Windows Release"></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64%20%7C%20ARM64)-0078D6?style=flat-square&logo=windows" alt="Windows 10 / 11">
   <img src="https://img.shields.io/badge/Language-C%2B%2B20%20(Native)-00599C?style=flat-square&logo=c%2B%2B" alt="C++20 Native">
-  <img src="https://img.shields.io/badge/Binary%20Size-~685%20KB%20(80k%20dicts)-success?style=flat-square" alt="Size ~685 KB">
+  <img src="https://img.shields.io/badge/Binary%20Size-~746%20KB%20(80k%20dicts)-success?style=flat-square" alt="Size ~746 KB">
   <img src="https://img.shields.io/badge/Dependencies-Zero%20(%2FMT)-brightgreen?style=flat-square" alt="Zero Dependencies">
   <a href="LICENSE"><img src="https://img.shields.io/github/license/iLuckyStar/RuSwitcher?style=flat-square" alt="MIT License"></a>
 </p>
@@ -23,9 +23,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/iLuckyStar/RuSwitcher/releases/download/win-v1.1.0/RuSwitcher-1.1.0-native-x64.exe"><b>⬇️ Скачать RuSwitcher.exe (v1.1.0 x64, 685 КБ)</b></a>
+  <a href="https://github.com/iLuckyStar/RuSwitcher/releases/download/win-v1.2.0/RuSwitcher-1.2.0-native-x64.exe"><b>⬇️ Скачать RuSwitcher.exe (v1.2.0 x64, 746 КБ)</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/iLuckyStar/RuSwitcher/releases/download/win-v1.1.0/RuSwitcher-1.1.0-native-x64.zip"><b>📦 Скачать ZIP-архив (342 КБ)</b></a>
+  <a href="https://github.com/iLuckyStar/RuSwitcher/releases/download/win-v1.2.0/RuSwitcher-1.2.0-native-x64.zip"><b>📦 Скачать ZIP-архив (377 КБ)</b></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/iLuckyStar/RuSwitcher/releases">Все релизы</a>
 </p>
@@ -34,7 +34,7 @@
 
 > **О проекте:**  
 > Оригинальная концепция и версия для macOS созданы **Рашидом Сайфутдиновым ([@rashn](https://github.com/rashn))** ([ruswitcher.app](https://ruswitcher.app) · [github.com/rashn/RuSwitcher](https://github.com/rashn/RuSwitcher)).  
-> Нативное издание для Windows (чистый C++20 Win32, паритет с **macOS 3.5.1 + PR #52**, буферизация клавиш `holdKeys`, встроенные 80k-словари и режимы Punto/Caramba) развивается в этом репозитории.
+> Нативное издание для Windows (чистый C++20 Win32, паритет с **macOS 3.6.0 / 3.6.1d**, буферизация клавиш `holdKeys`, встроенные 80k-словари и режимы Punto/Caramba) развивается в этом репозитории.
 
 ---
 
@@ -43,7 +43,12 @@
 Набрали `ghbdtn` вместо `привет` или целую фразу `ghbdtn vbh rfr ltkf`?  
 RuSwitcher исправляет раскладку **автоматически** (по пробелу/Enter/Tab или прямо **на лету на 3-й букве слова**) либо по горячей клавише (**двойной Ctrl**, **Caps Lock**, **Pause/Break**, **двойной Shift/Alt**).
 
-### Ключевые возможности v1.1.0
+### Ключевые возможности v1.2.0
+
+- **Новое в v1.2.0 (паритет с macOS 3.6.0 / 3.6.1c / 3.6.1d):**
+  - **Слова через дефис (#64):** автоконвертация `xnj-nj` → `что-то`, `gj-heccrb` → `по-русски`, `bp-pf` → `из-за`, ``dc`-nfrb`` → `всё-таки`, `rnj-yb,elm` → `кто-нибудь`, `dj-gthds[` → `во-первых`, `dj-dnjhs[` → `во-вторых` (при защите `hey-ey`, `bu-but`, `well-known`, `д-е-н-ь-г-и`, `шу-шу-шу`, `-v`, `--help`, `a--b`).
+  - **Защита от «слепых» словарей (#42):** автоматическое определение языковых пакетов, принимающих бессмыслицу (`he-IL`, `el-GR`, `pl-PL`, `cs-CZ`, `hu-HU`, `ro-RO`), и блокировка ложной автоконвертации в них.
+  - **Восстановление хуков после сна и разблокировки (`3.6.1d`):** чистая переустановка low-level хуков клавиатуры/мыши/фокуса и синхронизация `CapsLock` через 1.5 с после пробуждения или `WTS_SESSION_UNLOCK` в паузе ввода.
 
 - **Встроенные офлайн-словари (80 000 слов) + защищённый Windows SpellCheck:**
   - В бинарник вшиты компактные словари **30 000 английских** и **50 000 русских** слов (FrequencyWords, CC BY-SA 4.0) + точные триграммы.
@@ -75,7 +80,7 @@ RuSwitcher исправляет раскладку **автоматически*
   - Чёткая DPI-иконка активной раскладки в трее (**`EN`** / **`РУ`**).
   - В один клик в меню трея: *«Не авто-конвертировать в `<app.exe>`»* и *«Добавить «`<слово>`» в исключения»*.
   - Управление списками исключений слов (`NeverConvert`) и приложений (`ExcludedApps`) прямо в окне настроек + проверка конфликтов горячих клавиш.
-- **Один компактный `.exe` (~677 КБ):**
+- **Один компактный `.exe` (~746 КБ):**
   - Статическая линковка `/MT`, ноль сторонних зависимостей, RAM ~6–9 МБ, 0% CPU в простое.
 
 ### Сборка из исходников
@@ -98,8 +103,8 @@ python windows/native/tools/evaluate_instant.py --executable windows/native/buil
 
 ## English
 
-Native C++20 Win32 keyboard layout switcher and auto-corrector for Windows 10 / 11 (~677 KB standalone `.exe`, zero dependencies, zero telemetry).
+Native C++20 Win32 keyboard layout switcher and auto-corrector for Windows 10 / 11 (~746 KB standalone `.exe`, zero dependencies, zero telemetry).
 
 - **Offline 80k EN/RU Frequency Dictionaries + Script-Guarded Windows SpellCheck:** Works offline everywhere and fixes Windows `ISpellChecker` false-positive tokenization quirks.
-- **Upstream RuSwitcher 3.5.1 + PR #52 Parity:** Instant conversion while typing (0.000% FP across all 80k corpus words, 96.5%+ mistyped recall), trailing punctuation resolution (#15/#35/#41), two-caps fixes (#49), apostrophe/hyphen support (#51), word-shape guard (#54), proper nouns, and 154 tech/AI brand words (#34).
+- **Upstream RuSwitcher 3.6.0 / 3.6.1d Parity:** Instant conversion while typing (0.000% FP across all 80k corpus words, 96.5%+ mistyped recall), hyphenated compounds (#64), generalized blind-dictionary detection (#42: HE/EL/PL/CS/HU/RO), wake/session-unlock hook recovery (`a04ae0b`), trailing punctuation resolution (#15/#35/#41), two-caps fixes (#49), apostrophe support (#51), word-shape guard (#54), proper nouns, and 154+ tech/AI brand words (#34).
 - **Universal Windows Compatibility:** Works across browsers, Telegram, Word, Win11 Notepad (TSF pacing + `holdKeys` input queue), PowerShell, CMD, Windows Terminal, and UWP apps with full clipboard preservation and strict password/terminal/IDE safety.

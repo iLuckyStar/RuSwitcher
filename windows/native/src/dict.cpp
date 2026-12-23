@@ -1,11 +1,14 @@
 #include "dict.h"
 
 #include "brand_words.h"
+#include "diagnostics.h"
 #include "freq_dict.h"
 
 #include <spellcheck.h>
 #include <wrl/client.h>
 
+#include <array>
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 
@@ -23,6 +26,7 @@ struct CheckerEntry {
 };
 
 std::unordered_map<std::wstring, CheckerEntry> g_checkers;
+std::unordered_map<ULONG_PTR, bool> g_blind_cache;
 
 LANGID lang_from_tag(const wchar_t* tag) noexcept {
     if (!tag) return 0;
@@ -31,6 +35,11 @@ LANGID lang_from_tag(const wchar_t* tag) noexcept {
     if (wcsncmp(tag, L"uk", 2) == 0) return LANG_UKRAINIAN;
     if (wcsncmp(tag, L"be", 2) == 0) return LANG_BELARUSIAN;
     if (wcsncmp(tag, L"he", 2) == 0) return LANG_HEBREW;
+    if (wcsncmp(tag, L"el", 2) == 0) return LANG_GREEK;
+    if (wcsncmp(tag, L"pl", 2) == 0) return LANG_POLISH;
+    if (wcsncmp(tag, L"cs", 2) == 0) return LANG_CZECH;
+    if (wcsncmp(tag, L"hu", 2) == 0) return LANG_HUNGARIAN;
+    if (wcsncmp(tag, L"ro", 2) == 0) return LANG_ROMANIAN;
     if (wcsncmp(tag, L"de", 2) == 0) return LANG_GERMAN;
     if (wcsncmp(tag, L"fr", 2) == 0) return LANG_FRENCH;
     if (wcsncmp(tag, L"es", 2) == 0) return LANG_SPANISH;
@@ -48,6 +57,10 @@ bool is_cyrillic_letter(wchar_t c) noexcept {
 
 bool is_hebrew_letter(wchar_t c) noexcept {
     return (c >= 0x0590 && c <= 0x05FF);
+}
+
+bool is_greek_letter(wchar_t c) noexcept {
+    return (c >= 0x0370 && c <= 0x03FF) || (c >= 0x1F00 && c <= 0x1FFF);
 }
 
 // AURA-inspired Cyrillic consonant cluster guard: rejects gibberish like "икфсршш" ("brachii")
@@ -81,6 +94,8 @@ bool matches_tag_script(std::wstring_view word, const wchar_t* lang_tag) noexcep
             return is_cyrillic_letter(c);
         if (lang == LANG_HEBREW)
             return is_hebrew_letter(c);
+        if (lang == LANG_GREEK)
+            return is_greek_letter(c);
         return is_latin_letter(c);
     };
 
@@ -122,11 +137,30 @@ bool self_test_checker(ISpellChecker* checker, const wchar_t* lang_tag) noexcept
         return raw_spell_check(checker, L"\u0430\u0430\u0430\u0430\u0430\u0430\u0430") == WordStatus::Invalid &&
                raw_spell_check(checker, L"\u0430\u0431\u0430\u0431\u0430\u0431\u0430") == WordStatus::Invalid;
     }
-    if (lang == LANG_ENGLISH || lang == LANG_GERMAN || lang == LANG_FRENCH || lang == LANG_SPANISH) {
-        return raw_spell_check(checker, L"xxxxxxx") == WordStatus::Invalid &&
-               raw_spell_check(checker, L"xyxyxyx") == WordStatus::Invalid;
+    if (lang == LANG_ENGLISH || lang == LANG_GERMAN || lang == LANG_FRENCH || lang == LANG_SPANISH ||
+        lang == LANG_POLISH || lang == LANG_CZECH || lang == LANG_HUNGARIAN || lang == LANG_ROMANIAN) {
+        return raw_spell_check(checker, L"zxjvzkxj") == WordStatus::Invalid &&
+               raw_spell_check(checker, L"xxxxxxx") == WordStatus::Invalid;
     }
     return true;
+}
+
+std::wstring build_gibberish_probe(HKL layout) noexcept {
+    constexpr DWORD kProbeVks[] = {'Z', 'X', 'J', 'V', 'Z', 'K', 'X', 'J'};
+    std::array<BYTE, 256> state{};
+    std::wstring probe;
+    probe.reserve(std::size(kProbeVks));
+    for (DWORD vk : kProbeVks) {
+        const UINT scan = MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, layout);
+        wchar_t buf[8]{};
+        const int len = ToUnicodeEx(vk, scan, state.data(), buf, static_cast<int>(std::size(buf)), 0x4, layout);
+        if (len == 1 && IsCharAlphaW(buf[0])) {
+            probe.push_back(buf[0]);
+        }
+    }
+    if (probe.size() < 4) return {};
+    CharLowerBuffW(probe.data(), static_cast<DWORD>(probe.size()));
+    return probe;
 }
 
 void init_factory() noexcept {
@@ -189,6 +223,11 @@ const wchar_t* Dict::get_lang_tag(HKL layout) noexcept {
     if (lang == LANG_RUSSIAN) return L"ru-RU";
     if (lang == LANG_ENGLISH) return L"en-US";
     if (lang == LANG_HEBREW) return L"he-IL";
+    if (lang == LANG_GREEK) return L"el-GR";
+    if (lang == LANG_POLISH) return L"pl-PL";
+    if (lang == LANG_CZECH) return L"cs-CZ";
+    if (lang == LANG_HUNGARIAN) return L"hu-HU";
+    if (lang == LANG_ROMANIAN) return L"ro-RO";
     if (lang == LANG_UKRAINIAN) return L"uk-UA";
     if (lang == LANG_BELARUSIAN) return L"be-BY";
     if (lang == LANG_GERMAN) return L"de-DE";
@@ -260,6 +299,55 @@ bool Dict::is_valid_target(std::wstring_view lower_word, HKL layout) noexcept {
         return false;
     }
     return is_valid_word_or_name(lower_word, layout);
+}
+
+bool Dict::is_blind_dictionary(HKL layout) noexcept {
+    const LANGID lang = PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(layout)));
+    if (lang == LANG_HEBREW) return true;
+    if (FreqDict::is_supported(lang)) return false;
+
+    const wchar_t* tag = get_lang_tag(layout);
+    if (!tag) return false;
+
+    const auto key = reinterpret_cast<ULONG_PTR>(layout);
+    auto cached = g_blind_cache.find(key);
+    if (cached != g_blind_cache.end()) return cached->second;
+
+    init_factory();
+    if (!g_factory) return false;
+
+    BOOL supported = FALSE;
+    if (FAILED(g_factory->IsSupported(tag, &supported)) || !supported) {
+        // Upstream 87fe46f: unlisted language != blind dictionary.
+        g_blind_cache[key] = false;
+        return false;
+    }
+
+    ComPtr<ISpellChecker> checker;
+    if (FAILED(g_factory->CreateSpellChecker(tag, &checker)) || !checker) {
+        return false;
+    }
+
+    const std::wstring probe = build_gibberish_probe(layout);
+    if (probe.empty()) return false;
+
+    const bool blind = (raw_spell_check(checker.Get(), probe) == WordStatus::Valid);
+    if (blind) {
+        // Dead-spellchecker guard (upstream 87fe46f): if en-US also accepts gibberish, the spellcheck
+        // service is temporarily dead — postpone without caching so real dictionaries aren't poisoned.
+        ComPtr<ISpellChecker> en_checker;
+        BOOL en_supported = FALSE;
+        if (SUCCEEDED(g_factory->IsSupported(L"en-US", &en_supported)) && en_supported &&
+            SUCCEEDED(g_factory->CreateSpellChecker(L"en-US", &en_checker)) && en_checker &&
+            raw_spell_check(en_checker.Get(), L"zxjvzkxj") == WordStatus::Valid) {
+            log_event(L"dict: spell checker dead, postponing blind check");
+            return false;
+        }
+    }
+
+    g_blind_cache[key] = blind;
+    log_eventf(L"dict: %ls blind=%d", tag, blind ? 1 : 0);
+    return blind;
 }
 
 }  // namespace ruswitcher

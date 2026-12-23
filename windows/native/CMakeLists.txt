@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
 project(RuSwitcherNative LANGUAGES CXX)
 
-set(RUSWITCHER_VERSION "1.1.0" CACHE STRING "Display version embedded in RuSwitcher.exe")
-set(RUSWITCHER_VERSION_NUMERIC "1.1.0.0" CACHE STRING "Four-part numeric Windows version")
+set(RUSWITCHER_VERSION "1.2.0" CACHE STRING "Display version embedded in RuSwitcher.exe")
+set(RUSWITCHER_VERSION_NUMERIC "1.2.0.0" CACHE STRING "Four-part numeric Windows version")
 
 if(NOT RUSWITCHER_VERSION_NUMERIC MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$")
     message(FATAL_ERROR "RUSWITCHER_VERSION_NUMERIC must contain four numeric components")
@@ -35,7 +35,7 @@ add_executable(RuSwitcherNative WIN32
 
 target_compile_features(RuSwitcherNative PRIVATE cxx_std_20)
 target_compile_definitions(RuSwitcherNative PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(RuSwitcherNative PRIVATE user32 gdi32 shell32 advapi32 ole32 comctl32 uiautomationcore)
+target_link_libraries(RuSwitcherNative PRIVATE user32 gdi32 shell32 advapi32 ole32 comctl32 uiautomationcore wtsapi32)
 
 if(MSVC)
     target_compile_options(RuSwitcherNative PRIVATE /utf-8 /permissive- /W4
@@ -103,6 +103,7 @@ add_executable(RuSwitcherInstantTests
     src/freq_dict.cpp
     src/text_fixes.cpp
     src/dict.cpp
+    src/diagnostics.cpp
 )
 target_compile_features(RuSwitcherInstantTests PRIVATE cxx_std_20)
 target_compile_definitions(RuSwitcherInstantTests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -121,6 +122,7 @@ add_executable(RuSwitcherInstantHoldoutEval
     src/freq_dict.cpp
     src/text_fixes.cpp
     src/dict.cpp
+    src/diagnostics.cpp
 )
 target_compile_features(RuSwitcherInstantHoldoutEval PRIVATE cxx_std_20)
 target_compile_definitions(RuSwitcherInstantHoldoutEval PRIVATE RUSWITCHER_EVAL_HOLDOUT UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)

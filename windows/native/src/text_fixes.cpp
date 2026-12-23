@@ -348,6 +348,24 @@ bool is_built_in_never_convert(std::wstring_view word) noexcept {
     return false;
 }
 
+namespace {
+
+// Ambiguous 2-letter EN tokens whose RU key-images are common RU words (vetoes standalone
+// conversions in both directions, while hyphenated compounds like "bp-pf" -> "из-за" or
+// "dj-gthedsx" -> "во-первых" resolve unambiguously via target validation).
+bool is_ambiguous_en_collision(std::wstring_view word, HKL layout) noexcept {
+    if (PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(layout))) != LANG_ENGLISH) return false;
+    constexpr std::wstring_view kAmbiguous[]{
+        L"vs", L"dj", L"kb", L"jr", L"bp", L"ye", L"ds", L"jq", L"im"
+    };
+    for (auto candidate : kAmbiguous) {
+        if (word == candidate) return true;
+    }
+    return false;
+}
+
+}  // namespace
+
 bool is_common_short_word_for_layout(std::wstring_view word, HKL layout) noexcept {
     const LANGID language = PRIMARYLANGID(LOWORD(reinterpret_cast<ULONG_PTR>(layout)));
     // Exact upstream 3.5.1 ShortWords.swift (collision-closed audited sets!)
@@ -355,9 +373,7 @@ bool is_common_short_word_for_layout(std::wstring_view word, HKL layout) noexcep
         L"to", L"it", L"of", L"is", L"in", L"we", L"me", L"he", L"my", L"on",
         L"do", L"no", L"be", L"so", L"go", L"if", L"up", L"at", L"as", L"an",
         L"us", L"or", L"by", L"am", L"ok", L"hi", L"oh", L"ah", L"um", L"mr",
-        L"ya",
-        // Ambiguous EN tokens whose RU key-images are common RU words (vetoes both directions):
-        L"vs", L"dj", L"kb", L"jr", L"bp", L"ye", L"ds", L"jq", L"im"
+        L"ya"
     };
     constexpr std::wstring_view russian[]{
         L"\u043d\u0435", L"\u0442\u044b", L"\u043d\u0430", L"\u043e\u043d", L"\u043c\u044b",
@@ -372,6 +388,7 @@ bool is_common_short_word_for_layout(std::wstring_view word, HKL layout) noexcep
     };
     if (language == LANG_ENGLISH) {
         for (auto candidate : english) if (word == candidate) return true;
+        return is_ambiguous_en_collision(word, layout);
     } else if (language == LANG_RUSSIAN) {
         for (auto candidate : russian) if (word == candidate) return true;
     }
@@ -591,7 +608,8 @@ std::wstring convert_selection_smart(std::wstring_view text, HKL layout1, HKL la
     for (const auto& t : tokens) {
         if (!t.is_space) ++word_tokens;
     }
-    if (word_tokens <= 1 || !is_en_ru_pair(layout1, layout2)) {
+    if (word_tokens <= 1 || !is_en_ru_pair(layout1, layout2) ||
+        Dict::is_blind_dictionary(layout1) || Dict::is_blind_dictionary(layout2)) {
         return convert_text_bidirectional(text, layout1, layout2);
     }
 
@@ -756,18 +774,70 @@ std::wstring convert_selection_smart(std::wstring_view text, HKL layout1, HKL la
     return result;
 }
 
+namespace {
+
+bool is_hyphen_word(std::wstring_view s) noexcept {
+    if (s.size() < 3 || !is_alpha(s.front()) || !is_alpha(s.back())) return false;
+    bool has_hyphen = false;
+    bool prev_hyphen = false;
+    for (wchar_t c : s) {
+        if (c == L'-') {
+            if (prev_hyphen) return false;
+            has_hyphen = true;
+            prev_hyphen = true;
+            continue;
+        }
+        if (!is_alpha(c)) return false;
+        prev_hyphen = false;
+    }
+    return has_hyphen;
+}
+
+bool same_hyphen_positions(std::wstring_view a, std::wstring_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if ((a[i] == L'-') != (b[i] == L'-')) return false;
+    }
+    return true;
+}
+
+std::vector<std::wstring_view> split_hyphens(std::wstring_view s) {
+    std::vector<std::wstring_view> parts;
+    std::size_t pos = 0;
+    while (pos <= s.size()) {
+        const std::size_t dash = s.find(L'-', pos);
+        if (dash == std::wstring_view::npos) {
+            parts.push_back(s.substr(pos));
+            break;
+        }
+        parts.push_back(s.substr(pos, dash - pos));
+        pos = dash + 1;
+    }
+    return parts;
+}
+
+}  // namespace
+
 bool should_auto_convert(std::wstring_view typed, std::wstring_view converted,
                          HKL source, HKL target, bool caps,
                          WordStatus (*checker)(std::wstring_view, HKL) noexcept) noexcept {
     if (typed.size() < 2 || !checker) return false;
 
+    // Upstream 3.6.0 (#42): never auto-convert into a blind-dictionary language
+    // (Hebrew, Greek, Polish, Czech, Hungarian, Romanian packs that accept gibberish).
+    if (checker == &Dict::word_status && Dict::is_blind_dictionary(target)) return false;
+
+    // Upstream 3.6.1c (#64): hyphenated words ("xnj-nj" -> "что-то", "gj-heccrb" -> "по-русски",
+    // "dc`-nfrb" -> "всё-таки", "rnj-yb,elm" -> "кто-нибудь"). Reject "-v", "--help", "a--b".
+    const bool hyphenated = is_hyphen_word(converted) && same_hyphen_positions(typed, converted);
+
     // Upstream #54: the converted target MUST look like a real word (letters + optional single
     // internal apostrophe/hyphen). Prevents "аххаха" -> "f[[f[f" where ISpellChecker splits on '['!
-    if (!is_word_shape(converted)) return false;
+    if (!hyphenated && !is_word_shape(converted)) return false;
 
     // Parity with macOS issue #22: either typed is a word OR converted is a word
     // (allows Russian letters residing on ` [ ] ; ' , . keys when typed in EN).
-    if (!is_word_text(typed) && !is_word_shape(converted)) return false;
+    if (!hyphenated && !is_word_text(typed) && !is_word_shape(converted)) return false;
 
     if (!caps) {
         if (is_all_caps(typed)) return false;
@@ -779,6 +849,53 @@ bool should_auto_convert(std::wstring_view typed, std::wstring_view converted,
 
     // Built-in developer/CLI/slang never-convert guard on BOTH typed and converted.
     if (is_built_in_never_convert(lower_typed)) return false;
+
+    if (hyphenated) {
+        const auto conv_parts = split_hyphens(lower_converted);
+        if (conv_parts.size() < 2) return false;
+
+        // Every part must be >= 2 chars (rejects spelled-out "д-е-н-ь-г-и"), and 2-char parts
+        // must be in the audited ShortWords list (rejects "шу-шу-шу", "hey-ey" -> "ру-ун").
+        for (const auto part : conv_parts) {
+            if (part.size() < 2) return false;
+            if (part.size() == 2 && !is_common_short_word_for_layout(part, target)) return false;
+        }
+
+        // Target validation: whole hyphenated compound OR every individual part valid.
+        bool target_ok = target_valid_with_checker(lower_converted, target, checker);
+        if (!target_ok) {
+            target_ok = true;
+            for (const auto part : conv_parts) {
+                const bool part_ok = (part.size() == 2)
+                                         ? is_common_short_word_for_layout(part, target)
+                                         : target_valid_with_checker(part, target, checker);
+                if (!part_ok) {
+                    target_ok = false;
+                    break;
+                }
+            }
+        }
+        if (!target_ok) return false;
+
+        // Source-side per-part veto (upstream 3.6.1c #64): protect "well-known", "hey-ey", "bu-but",
+        // "in-out", "to-do", "utf-eight".
+        const auto src_parts = split_hyphens(lower_typed);
+        const bool any_src_part_3plus = std::any_of(
+            src_parts.begin(), src_parts.end(),
+            [](std::wstring_view p) noexcept { return p.size() >= 3; });
+        if (any_src_part_3plus && checker(lower_typed, source) == WordStatus::Valid) return false;
+        for (const auto part : src_parts) {
+            if (part.size() >= 3 &&
+                (checker(part, source) == WordStatus::Valid || is_built_in_never_convert(part))) {
+                return false;
+            }
+            if (part.size() == 2 && is_common_short_word_for_layout(part, source) &&
+                !is_ambiguous_en_collision(part, source)) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     // 2-letter words: collision-closed ShortWords list ONLY (never trust ISpellChecker on 2 letters).
     if (typed.size() == 2) {

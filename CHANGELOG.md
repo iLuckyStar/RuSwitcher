@@ -7,6 +7,27 @@ RuSwitcher is an open-source, lightweight, keyboard layout switcher and auto-cor
 
 ---
 
+## [1.2.0] — 2026-12-23
+
+### Upstream 3.6.0 / 3.6.1c / 3.6.1d Parity Release (Native x64 C++20)
+*Ported Windows-applicable improvements directly from upstream `rashn/RuSwitcher` (`v3.6.0` `16cd3de`/`87fe46f`, `v3.6.1c` `3a48eda`, `v3.6.1d` `a04ae0b`) without merging legacy `.NET` commit `5336535`.*
+
+#### Added & Improved
+- **Hyphenated Words Auto-Conversion (`3.6.1c`, `#64`, `text_fixes.cpp`):**
+  - Converts hyphenated compounds where hyphen positions match across layouts: `xnj-nj` → `что-то`, `gj-heccrb` → `по-русски`, `bp-pf` → `из-за`, ``dc`-nfrb`` → `всё-таки`, `rnj-yb,elm` → `кто-нибудь`, `dj-gthds[` → `во-первых`, `dj-dnjhs[` → `во-вторых`.
+  - Preserves standalone 2-letter collision vetoes (`vs`, `dj`, `kb`, `jr`, `bp`, `ye`, `ds`, `jq`, `im`) via `is_ambiguous_en_collision()` without blocking valid hyphenated compounds.
+  - Guards `ISpellChecker` whole-string check with `any_src_part_3plus` so Windows `en-US` spellchecker doesn't falsely accept all-2-letter strings like `bp-pf`, while keeping per-part vetoes for `to-do`, `in-out`, `hey-ey`, `bu-but`, `well-known`, `д-е-н-ь-г-и`, `шу-шу-шу`, `-v`, `--help`, and `a--b`.
+- **Generalized Blind-Dictionary Detection (`3.6.0`, `#42`, `dict.h`, `dict.cpp`, `text_fixes.cpp`, `tray.cpp`):**
+  - Probes target language packs with gibberish keystroke sequences (`zxjvzkxj` / `xxxxxxx`) and blocks auto-conversion / smart selection flips into packs that accept gibberish (Hebrew, Greek, Polish, Czech, Hungarian, Romanian).
+  - Adds dead-spellchecker guard (`en-US` probe without caching on failure), caches unlisted languages as `false` (`87fe46f`), and adds tray labels/codes for `ΕΛ`, `PL`, `CS`, `HU`, `RO`.
+- **Hook Recovery After Sleep/Wake & Session Unlock (`3.6.1d`, `a04ae0b`, `engine.h`, `engine.cpp`, `main.cpp`):**
+  - Subscribes to `WM_POWERBROADCAST` (`PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`) and `WM_WTSSESSION_CHANGE` (`WTS_SESSION_UNLOCK`) via `wtsapi32`.
+  - After a 1500 ms settle delay and ≥500 ms typing idle, cleanly unhitches and reinstalls keyboard/mouse/foreground hooks, resets held-key buffers, resyncs `CapsLock`, and refreshes the tray indicator.
+- **Build & Test Hygiene (`CMakeLists.txt`, `tests/test_main.cpp`):**
+  - Linked `src/diagnostics.cpp` into `RuSwitcherInstantTests` and `RuSwitcherInstantHoldoutEval`; bumped version to `1.2.0` (`1.2.0.0`); added unit tests for `#64` (7 convert + 8 reject cases) and `#42` (`is_blind_dictionary`).
+
+---
+
 ## [1.1.0] — 2026-12-10
 
 ### Deep Reliability, Zero-False-Positive & App-Compatibility Upgrade (Native x64 C++20)

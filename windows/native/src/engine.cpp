@@ -38,6 +38,7 @@ constexpr UINT kLineMessage = WM_APP + 6;
 constexpr UINT kInstantMessage = WM_APP + 7;
 constexpr UINT kInputMessage = WM_APP + 8;
 constexpr UINT kEmptyCheckMessage = WM_APP + 10;
+constexpr UINT kReinstallHooksMessage = WM_APP + 20;
 
 constexpr ULONGLONG kDoubleTapWindowMs = 380;
 constexpr ULONGLONG kMaxTapHoldMs = 350;
@@ -1544,6 +1545,34 @@ struct Engine::Impl {
         SetEvent(self->hook_ready);
         if (installed) {
             while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+                if (message.message == kReinstallHooksMessage) {
+                    if (self->keyboard_hook) {
+                        UnhookWindowsHookEx(self->keyboard_hook);
+                        self->keyboard_hook = nullptr;
+                    }
+                    if (self->mouse_hook) {
+                        UnhookWindowsHookEx(self->mouse_hook);
+                        self->mouse_hook = nullptr;
+                    }
+                    if (self->foreground_hook) {
+                        UnhookWinEvent(self->foreground_hook);
+                        self->foreground_hook = nullptr;
+                    }
+                    self->hook_keys = {};
+                    self->holding_keys.store(false, std::memory_order_release);
+                    {
+                        std::lock_guard<std::mutex> lock(self->held_mutex);
+                        self->held_keys.clear();
+                    }
+                    self->hook_caps = (GetKeyState(VK_CAPITAL) & 1) != 0;
+                    self->hook_can_hold_boundary.store(false, std::memory_order_relaxed);
+                    if (self->install_hooks()) {
+                        log_event(L"hook: reinstalled after system resume/unlock");
+                    } else {
+                        log_event(L"hook: reinstall failed after system resume/unlock");
+                    }
+                    continue;
+                }
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
@@ -2210,6 +2239,21 @@ void Engine::poll_deferred() noexcept { impl_->poll_deferred(); }
 bool Engine::consume_action(UINT message, std::uint64_t id) noexcept { return impl_->consume_action(message, id); }
 void Engine::clear_session_exceptions() noexcept { impl_->session_exceptions.clear(); }
 std::size_t Engine::session_exceptions_count() const noexcept { return impl_->session_exceptions.size(); }
+
+void Engine::reinstall_hooks() noexcept {
+    if (!impl_->hook_thread_id) return;
+    impl_->clear_all();
+    impl_->ctrl_tracker = {};
+    impl_->shift_tracker = {};
+    impl_->alt_tracker = {};
+    PostThreadMessageW(impl_->hook_thread_id, kReinstallHooksMessage, 0, 0);
+}
+
+bool Engine::is_typing_idle(ULONGLONG min_idle_ms) const noexcept {
+    const ULONGLONG last = impl_->hook_last_typing_time.load(std::memory_order_relaxed);
+    if (!last) return true;
+    return (GetTickCount64() - last) >= min_idle_ms;
+}
 
 void Engine::set_enabled(bool enabled) noexcept {
     impl_->hook_enabled.store(false, std::memory_order_release);
