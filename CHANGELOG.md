@@ -7,6 +7,16 @@ RuSwitcher is an open-source, lightweight, keyboard layout switcher and auto-cor
 
 ---
 
+## [1.2.1] — 2026-12-23
+
+### Double-Ctrl Hotfix (Native x64 C++20)
+- **Fixed `WH_KEYBOARD_LL` vs `GetAsyncKeyState` race (`engine.cpp`):** `keyboard_proc` published the 2nd `Ctrl` `WM_KEYUP` before `CallNextHookEx` returned, causing `physical_modifiers_down()` inside `convert_or_undo()`, `convert_line()`, and `change_case()` to silently abort double-Ctrl actions. Replaced with `wait_physical_modifiers_up(60)` polling every 2 ms.
+- **Removed duplicate `convert_selection()` call (`engine.cpp`):** Tracked `selection_checked` in `convert_or_undo()` so empty-buffer invocations probe selection at most once.
+- **Enabled `switch_layout()` Stage 3 fallback for all non-protected windows (`engine.cpp`):** Removed the terminal-only gate so configured OS layout toggle chords (`HKCU\Keyboard Layout\Toggle`) also rescue stubborn WinUI/UWP/Electron/Chromium windows after `wait_physical_modifiers_up(40)`.
+- **UX & diagnostics (`engine.cpp`, `main.cpp`, `tray.cpp`):** Widened `kDoubleTapWindowMs` from `380` to `450` ms, added immediate `g_tray->update_indicator()` refresh on `kTriggerMessage`, added diagnostic logging for double-tap dispatch and `switch_layout_direct()`, and extended `EngineStateTests` to verify the 2nd quick `VK_LCONTROL` tap arms `kTriggerMessage`.
+
+---
+
 ## [1.2.0] — 2026-12-23
 
 ### Upstream 3.6.0 / 3.6.1c / 3.6.1d Parity Release (Native x64 C++20)

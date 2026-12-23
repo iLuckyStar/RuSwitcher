@@ -36,6 +36,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     }
     if (message == kTriggerMessage && g_engine) {
         if (g_engine->consume_action(message, static_cast<std::uint64_t>(wparam))) g_engine->convert_or_undo();
+        if (g_tray) g_tray->update_indicator();
         return 0;
     }
     if (message == kBoundaryMessage && g_engine) {
@@ -139,7 +140,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     ruswitcher::Settings settings;
     // Warm up offline 80k frequency dictionaries and Windows SpellChecker before first keystroke.
     ruswitcher::Dict::warm_up();
-    ruswitcher::log_event(L"startup: RuSwitcher v1.2.0 initialized");
+    ruswitcher::log_event(L"startup: RuSwitcher v1.2.1 initialized");
 
     const BOOL session_notif = WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION);
 

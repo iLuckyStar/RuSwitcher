@@ -40,7 +40,7 @@ constexpr UINT kInputMessage = WM_APP + 8;
 constexpr UINT kEmptyCheckMessage = WM_APP + 10;
 constexpr UINT kReinstallHooksMessage = WM_APP + 20;
 
-constexpr ULONGLONG kDoubleTapWindowMs = 380;
+constexpr ULONGLONG kDoubleTapWindowMs = 450;
 constexpr ULONGLONG kMaxTapHoldMs = 350;
 constexpr ULONGLONG kMaxHoldKeysMs = 450;
 constexpr ULONGLONG kEnterHoldFreshMs = 4000;
@@ -260,6 +260,16 @@ int read_windows_layout_toggle_hotkey() noexcept {
     return result;
 }
 
+bool wait_physical_modifiers_up(DWORD max_wait_ms = 60) noexcept {
+    if (!physical_modifiers_down()) return true;
+    const ULONGLONG deadline = GetTickCount64() + max_wait_ms;
+    while (GetTickCount64() < deadline) {
+        sleep_precise_ms(2);
+        if (!physical_modifiers_down()) return true;
+    }
+    return !physical_modifiers_down();
+}
+
 // Multi-stage universal layout switcher (Win32, Win11 Notepad, UWP, Chromium, Electron, PowerShell, CMD, Windows Terminal).
 bool switch_layout(HKL layout) noexcept {
     if (!layout) return false;
@@ -310,8 +320,9 @@ bool switch_layout(HKL layout) noexcept {
         if (matches_desired()) return true;
     }
 
-    // Stage 3: Terminal / Console hardware toggle chord fallback when OS blocked WM_INPUTLANGCHANGEREQUEST.
-    if (is_terminal_window(target.foreground)) {
+    // Stage 3: Configured OS layout toggle chord fallback when WM_INPUTLANGCHANGEREQUEST
+    // and ActivateKeyboardLayout did not flip the target window's layout.
+    if (wait_physical_modifiers_up(40)) {
         const int toggle = read_windows_layout_toggle_hotkey();
         if (toggle == 1 || toggle == 2) {
             const WORD mod = (toggle == 1) ? VK_LMENU : VK_LCONTROL;
@@ -955,6 +966,7 @@ struct Engine::Impl {
                                                                            : 0)
                                    : (t_match == TriggerKey::CtrlDoubleTap ? kTriggerMessage : 0);
         if (!kind) return;
+        log_eventf(L"hotkey: double_tap kind=%u", kind);
         action_target = event_target;
         action_sequence = processed_sequence;
         action_epoch = enable_epoch.load();
@@ -1843,7 +1855,8 @@ struct Engine::Impl {
         const HKL target = target_layout(source);
         if (!source || !target) return;
 
-        switch_layout(target);
+        const bool switched = switch_layout(target);
+        log_eventf(L"switch: direct ok=%d", switched ? 1 : 0);
         clear_all();
 
         if (settings && settings->sound_on_switch()) {
@@ -1999,7 +2012,10 @@ struct Engine::Impl {
 
     void convert_or_undo() noexcept {
         if (!enabled) return;
-        if (physical_modifiers_down()) return;
+        if (!wait_physical_modifiers_up(60)) {
+            log_event(L"trigger: aborted (physical modifiers held)");
+            return;
+        }
         if (is_protected_foreground()) return;
 
         // 1. Undo / Reconvert immediately after a conversion (works in ALL apps!)
@@ -2008,7 +2024,9 @@ struct Engine::Impl {
         }
 
         // 2. If buffer is empty, check for active text selection first (e.g. highlighted with mouse / Shift+Arrows).
+        bool selection_checked = false;
         if (buffer.is_line_empty()) {
+            selection_checked = true;
             bool had_sel = false;
             if (convert_selection(true, &had_sel)) {
                 if (settings && settings->sound_on_switch()) MessageBeep(MB_OK);
@@ -2044,19 +2062,20 @@ struct Engine::Impl {
             if (convert_prev_word_boundary()) return;
         }
 
-        // Fallback: check selection once more, otherwise switch layout directly (never silently fail!).
-        bool had_sel = false;
-        if (convert_selection(true, &had_sel)) {
-            if (settings && settings->sound_on_switch()) MessageBeep(MB_OK);
-            return;
+        // Fallback: check selection once (if not already probed), otherwise switch layout directly.
+        if (!selection_checked) {
+            bool had_sel = false;
+            if (convert_selection(true, &had_sel)) {
+                if (settings && settings->sound_on_switch()) MessageBeep(MB_OK);
+                return;
+            }
+            if (had_sel) return;
         }
-        if (!had_sel) {
-            switch_layout_direct();
-        }
+        switch_layout_direct();
     }
 
     void convert_line() noexcept {
-        if (!enabled || physical_modifiers_down()) return;
+        if (!enabled || !wait_physical_modifiers_up(60)) return;
         restore_target_focus(last_foreground, message_window);
         if (is_protected_foreground()) return;
         const auto target = capture_input_target();
@@ -2089,7 +2108,7 @@ struct Engine::Impl {
     }
 
     void change_case() noexcept {
-        if (!enabled || physical_modifiers_down()) return;
+        if (!enabled || !wait_physical_modifiers_up(60)) return;
         restore_target_focus(last_foreground, message_window);
         if (is_protected_foreground()) return;
         const auto target = capture_input_target();
@@ -2171,12 +2190,18 @@ bool run_engine_state_tests() {
     state.on_key_up(VK_LCONTROL);
     if (state.ctrl_tracker.last_tap != 0) return false;
 
-    // Quick tap (80ms) DOES arm last_tap, and second quick tap within 380ms triggers!
+    // Quick tap (80ms) DOES arm last_tap, and second quick tap within window triggers kTriggerMessage!
     state.event_time = 2000;
     state.on_key_down(VK_LCONTROL, 0, 0, false);
     state.event_time = 2080;
     state.on_key_up(VK_LCONTROL);
     if (state.ctrl_tracker.last_tap != 2080) return false;
+    state.event_time = 2200;
+    state.on_key_down(VK_LCONTROL, 0, 0, false);
+    state.event_time = 2260;
+    state.on_key_up(VK_LCONTROL);
+    if (!state.action_pending || state.action_kind != kTriggerMessage) return false;
+    state.action_pending = false;
 
     // 5. Backspace updates word & line buffer instead of wiping everything!
     const HKL en = reinterpret_cast<HKL>(static_cast<ULONG_PTR>(0x04090409));

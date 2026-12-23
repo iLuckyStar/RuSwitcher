@@ -530,7 +530,7 @@ struct Tray::Impl {
             update_indicator(true);
         } else if (id == kCommandAbout) {
             MessageBoxW(nullptr,
-                        L"RuSwitcher для Windows v1.2.0 (Native x64 C++20)\n\n"
+                        L"RuSwitcher для Windows v1.2.1 (Native x64 C++20)\n\n"
                         L"Паритет с RuSwitcher macOS 3.6.0 / 3.6.1d + PR #52 + защита AURA:\n"
                         L"• Офлайн-словари 30 000 EN + 50 000 RU + 200 000+ слов Windows SpellCheck.\n"
                         L"• Слова через дефис («xnj-nj» → «что-то», «gj-heccrb» → «по-русски», #64).\n"

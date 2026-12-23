@@ -1,6 +1,6 @@
 {
-  "sha256": "276778cfd7d340524fcdac16d35ae47fddc91dc657a5b49c21860ef78026faa3",
-  "url": "https://github.com/iLuckyStar/RuSwitcher/releases/tag/win-v1.2.0",
-  "version": "1.2.0",
-  "notes": "v1.2.0: Upstream 3.6.0/3.6.1c/3.6.1d parity — hyphenated words auto-conversion (#64: что-то, по-русски, из-за, всё-таки, кто-нибудь, во-первых, во-вторых), generalized blind-dictionary detection (#42: HE/EL/PL/CS/HU/RO), and low-level hook recovery after sleep/wake and session unlock (a04ae0b)."
+  "sha256": "ff062cc6865b7f7b7655b32188ec2cc51f7aa9cbafdeabe79351fb752934f0ae",
+  "url": "https://github.com/iLuckyStar/RuSwitcher/releases/tag/win-v1.2.1",
+  "version": "1.2.1",
+  "notes": "v1.2.1: Fixed double-Ctrl layout switching/conversion race (WH_KEYBOARD_LL vs GetAsyncKeyState), removed duplicate selection probe, enabled Stage 3 OS layout toggle fallback for non-terminal windows, widened double-tap window to 450ms, and refreshed tray badge immediately on trigger."
 }
