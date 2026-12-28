@@ -17,12 +17,14 @@ using Microsoft::WRL::ComPtr;
 namespace ruswitcher {
 namespace {
 
+constexpr ULONGLONG kSpellRetryCooldownMs = 15000;
 ComPtr<ISpellCheckerFactory> g_factory;
-bool g_factory_attempted = false;
+ULONGLONG g_factory_last_attempt = 0;
 
 struct CheckerEntry {
     ComPtr<ISpellChecker> checker;
     bool reliable{false};
+    ULONGLONG retry_after{0};
 };
 
 std::unordered_map<std::wstring, CheckerEntry> g_checkers;
@@ -164,8 +166,13 @@ std::wstring build_gibberish_probe(HKL layout) noexcept {
 }
 
 void init_factory() noexcept {
-    if (g_factory_attempted) return;
-    g_factory_attempted = true;
+    if (g_factory) return;
+    const ULONGLONG now = GetTickCount64();
+    if (g_factory_last_attempt && now >= g_factory_last_attempt &&
+        (now - g_factory_last_attempt) < kSpellRetryCooldownMs) {
+        return;
+    }
+    g_factory_last_attempt = now;
     HRESULT hr = CoCreateInstance(__uuidof(SpellCheckerFactory), nullptr, CLSCTX_INPROC_SERVER,
                                   IID_PPV_ARGS(&g_factory));
     if (FAILED(hr)) {
@@ -179,8 +186,13 @@ CheckerEntry get_checker_entry(const wchar_t* lang_tag) noexcept {
     if (!g_factory) return {};
 
     const std::wstring key(lang_tag);
+    const ULONGLONG now = GetTickCount64();
     auto it = g_checkers.find(key);
-    if (it != g_checkers.end()) return it->second;
+    if (it != g_checkers.end()) {
+        if (it->second.reliable || now < it->second.retry_after) {
+            return it->second;
+        }
+    }
 
     CheckerEntry entry{};
     BOOL supported = FALSE;
@@ -192,6 +204,9 @@ CheckerEntry get_checker_entry(const wchar_t* lang_tag) noexcept {
             entry.checker = checker;
             entry.reliable = true;
         }
+    }
+    if (!entry.reliable) {
+        entry.retry_after = now + kSpellRetryCooldownMs;
     }
 
     g_checkers[key] = entry;
@@ -331,9 +346,9 @@ bool Dict::is_blind_dictionary(HKL layout) noexcept {
     const std::wstring probe = build_gibberish_probe(layout);
     if (probe.empty()) return false;
 
-    const bool blind = (raw_spell_check(checker.Get(), probe) == WordStatus::Valid);
+    bool blind = (raw_spell_check(checker.Get(), probe) == WordStatus::Valid);
     if (blind) {
-        // Dead-spellchecker guard (upstream 87fe46f): if en-US also accepts gibberish, the spellcheck
+        // Dead-spellchecker guard (upstream 87fe46f + #66): if en-US also accepts gibberish, the spellcheck
         // service is temporarily dead — postpone without caching so real dictionaries aren't poisoned.
         ComPtr<ISpellChecker> en_checker;
         BOOL en_supported = FALSE;
@@ -343,6 +358,9 @@ bool Dict::is_blind_dictionary(HKL layout) noexcept {
             log_event(L"dict: spell checker dead, postponing blind check");
             return false;
         }
+        // Re-probe target once en-US answered (upstream #66): avoids caching blind=true if the OS
+        // spellcheck service woke up right between the first and second requests.
+        blind = (raw_spell_check(checker.Get(), probe) == WordStatus::Valid);
     }
 
     g_blind_cache[key] = blind;

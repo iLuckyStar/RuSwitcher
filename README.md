@@ -1,4 +1,4 @@
-# RuSwitcher for Windows v1.2.1 (Native x64 / ARM64)
+# RuSwitcher for Windows v1.2.2 (Native x64 / ARM64)
 
 <p align="center">
   <img src="windows/native/assets/RuSwitcher.ico" width="128" alt="RuSwitcher Windows Icon">
@@ -13,7 +13,7 @@
   <a href="https://github.com/iLuckyStar/RuSwitcher/releases/latest"><img src="https://img.shields.io/github/v/release/iLuckyStar/RuSwitcher?style=flat-square&label=Windows%20Release" alt="Windows Release"></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64%20%7C%20ARM64)-0078D6?style=flat-square&logo=windows" alt="Windows 10 / 11">
   <img src="https://img.shields.io/badge/Language-C%2B%2B20%20(Native)-00599C?style=flat-square&logo=c%2B%2B" alt="C++20 Native">
-  <img src="https://img.shields.io/badge/Binary%20Size-~747%20KB%20(80k%20dicts)-success?style=flat-square" alt="Size ~747 KB">
+  <img src="https://img.shields.io/badge/Binary%20Size-~768%20KB%20(80k%20dicts)-success?style=flat-square" alt="Size ~768 KB">
   <img src="https://img.shields.io/badge/Dependencies-Zero%20(%2FMT)-brightgreen?style=flat-square" alt="Zero Dependencies">
   <a href="LICENSE"><img src="https://img.shields.io/github/license/iLuckyStar/RuSwitcher?style=flat-square" alt="MIT License"></a>
 </p>
@@ -23,9 +23,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/iLuckyStar/RuSwitcher/releases/download/win-v1.2.1/RuSwitcher-1.2.1-native-x64.exe"><b>⬇️ Скачать RuSwitcher.exe (v1.2.1 x64, 747 КБ)</b></a>
+  <a href="https://github.com/iLuckyStar/RuSwitcher/releases/download/win-v1.2.2/RuSwitcher-1.2.2-native-x64.exe"><b>⬇️ Скачать RuSwitcher.exe (v1.2.2 x64, 768 КБ)</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/iLuckyStar/RuSwitcher/releases/download/win-v1.2.1/RuSwitcher-1.2.1-native-x64.zip"><b>📦 Скачать ZIP-архив (377 КБ)</b></a>
+  <a href="https://github.com/iLuckyStar/RuSwitcher/releases/download/win-v1.2.2/RuSwitcher-1.2.2-native-x64.zip"><b>📦 Скачать ZIP-архив (387 КБ)</b></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/iLuckyStar/RuSwitcher/releases">Все релизы</a>
 </p>
@@ -43,8 +43,9 @@
 Набрали `ghbdtn` вместо `привет` или целую фразу `ghbdtn vbh rfr ltkf`?  
 RuSwitcher исправляет раскладку **автоматически** (по пробелу/Enter/Tab или прямо **на лету на 3-й букве слова**) либо по горячей клавише (**двойной Ctrl**, **Caps Lock**, **Pause/Break**, **двойной Shift/Alt**).
 
-### Ключевые возможности v1.2.1
+### Ключевые возможности v1.2.2
 
+- **Новое в v1.2.2:** устойчивость `ISpellChecker` и `is_blind_dictionary` при раннем старте Windows (апстрим `#66`), фиксированная раскладка по умолчанию для конкретных приложений прямо из трея (`Всегда EN` / `Всегда РУ`), и лёгкая встроенная автопроверка обновлений по `windows/version.json` (`WinHTTP`, отключается в трее).
 - **Исправлено в v1.2.1:** устранена гонка `WH_KEYBOARD_LL` vs `GetAsyncKeyState` при двойном нажатии `Ctrl` (добавлено ожидание `wait_physical_modifiers_up`), убрана повторная проверка выделения, включён откат Stage 3 (`HKCU\Keyboard Layout\Toggle`) для всех незащищённых окон Windows 11, окно двойного тапа расширено до `450` мс и добавлено немедленное обновление иконки в трее.
 - **Паритет с macOS 3.6.0 / 3.6.1c / 3.6.1d (v1.2.0):**
   - **Слова через дефис (#64):** автоконвертация `xnj-nj` → `что-то`, `gj-heccrb` → `по-русски`, `bp-pf` → `из-за`, ``dc`-nfrb`` → `всё-таки`, `rnj-yb,elm` → `кто-нибудь`, `dj-gthds[` → `во-первых`, `dj-dnjhs[` → `во-вторых` (при защите `hey-ey`, `bu-but`, `well-known`, `д-е-н-ь-г-и`, `шу-шу-шу`, `-v`, `--help`, `a--b`).
@@ -81,7 +82,7 @@ RuSwitcher исправляет раскладку **автоматически*
   - Чёткая DPI-иконка активной раскладки в трее (**`EN`** / **`РУ`**).
   - В один клик в меню трея: *«Не авто-конвертировать в `<app.exe>`»* и *«Добавить «`<слово>`» в исключения»*.
   - Управление списками исключений слов (`NeverConvert`) и приложений (`ExcludedApps`) прямо в окне настроек + проверка конфликтов горячих клавиш.
-- **Один компактный `.exe` (~747 КБ):**
+- **Один компактный `.exe` (~768 КБ):**
   - Статическая линковка `/MT`, ноль сторонних зависимостей, RAM ~6–9 МБ, 0% CPU в простое.
 
 ### Сборка из исходников
@@ -104,7 +105,7 @@ python windows/native/tools/evaluate_instant.py --executable windows/native/buil
 
 ## English
 
-Native C++20 Win32 keyboard layout switcher and auto-corrector for Windows 10 / 11 (~747 KB standalone `.exe`, zero dependencies, zero telemetry).
+Native C++20 Win32 keyboard layout switcher and auto-corrector for Windows 10 / 11 (~768 KB standalone `.exe`, zero dependencies, zero telemetry).
 
 - **Offline 80k EN/RU Frequency Dictionaries + Script-Guarded Windows SpellCheck:** Works offline everywhere and fixes Windows `ISpellChecker` false-positive tokenization quirks.
 - **Upstream RuSwitcher 3.6.0 / 3.6.1d Parity:** Instant conversion while typing (0.000% FP across all 80k corpus words, 96.5%+ mistyped recall), hyphenated compounds (#64), generalized blind-dictionary detection (#42: HE/EL/PL/CS/HU/RO), wake/session-unlock hook recovery (`a04ae0b`), trailing punctuation resolution (#15/#35/#41), two-caps fixes (#49), apostrophe support (#51), word-shape guard (#54), proper nouns, and 154+ tech/AI brand words (#34).

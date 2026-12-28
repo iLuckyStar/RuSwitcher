@@ -5,6 +5,7 @@
 #include "input_safety.h"
 #include "settings.h"
 #include "settings_dialog.h"
+#include "updater.h"
 
 #include <shellapi.h>
 
@@ -41,6 +42,12 @@ constexpr UINT kCommandAddLastWordException = 122;
 constexpr UINT kCommandDiagnosticLog = 123;
 constexpr UINT kCommandClearSessionExceptions = 124;
 constexpr UINT kCommandOpenDiagnosticLog = 125;
+constexpr UINT kCommandAppLayoutNone = 126;
+constexpr UINT kCommandAppLayoutFirst = 127;
+constexpr UINT kCommandAppLayoutSecond = 128;
+constexpr UINT kCommandCheckUpdates = 129;
+constexpr UINT kCommandCheckUpdatesNow = 130;
+constexpr UINT kUpdateResultMessage = WM_APP + 21;
 
 constexpr UINT kTriggerBase = 200;       // 200..204
 constexpr UINT kSwitchBase = 210;        // 210..215
@@ -312,14 +319,17 @@ struct Tray::Impl {
         const HMENU trigger_menu = CreatePopupMenu();
         const HMENU switch_menu = CreatePopupMenu();
         const HMENU case_menu = CreatePopupMenu();
+        const HMENU app_layout_menu = CreatePopupMenu();
         const HMENU first_menu = CreatePopupMenu();
         const HMENU second_menu = CreatePopupMenu();
-        if (!menu || !scope_menu || !trigger_menu || !switch_menu || !case_menu || !first_menu || !second_menu) {
+        if (!menu || !scope_menu || !trigger_menu || !switch_menu || !case_menu ||
+            !app_layout_menu || !first_menu || !second_menu) {
             if (menu) DestroyMenu(menu);
             if (scope_menu) DestroyMenu(scope_menu);
             if (trigger_menu) DestroyMenu(trigger_menu);
             if (switch_menu) DestroyMenu(switch_menu);
             if (case_menu) DestroyMenu(case_menu);
+            if (app_layout_menu) DestroyMenu(app_layout_menu);
             if (first_menu) DestroyMenu(first_menu);
             if (second_menu) DestroyMenu(second_menu);
             menu_open = false;
@@ -334,11 +344,25 @@ struct Tray::Impl {
         AppendMenuW(menu, checked(engine.enabled()), kCommandEnabled, L"Включено");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
-        // Quick contextual exclusions (AURA / macOS RuSwitcher style!)
+        // Quick contextual exclusions & per-app default layout rules (AURA / macOS RuSwitcher style!)
         if (!menu_target_proc.empty() && !is_password_manager(menu_target_proc)) {
             const bool excluded = settings.is_excluded_app(menu_target_proc);
             const std::wstring label = L"Не авто-конвертировать в " + menu_target_proc;
             AppendMenuW(menu, checked(excluded), kCommandExcludeCurrentApp, label.c_str());
+
+            const auto rule = settings.app_default_layout(menu_target_proc);
+            const std::wstring first_label = L"Всегда " + layout_short_code(settings.first_layout());
+            const std::wstring second_label = L"Всегда " + layout_short_code(settings.second_layout());
+            AppendMenuW(app_layout_menu, checked(rule == AppLayoutRule::None),
+                        kCommandAppLayoutNone, L"Запоминать (по умолчанию)");
+            AppendMenuW(app_layout_menu, checked(rule == AppLayoutRule::First),
+                        kCommandAppLayoutFirst, first_label.c_str());
+            AppendMenuW(app_layout_menu, checked(rule == AppLayoutRule::Second),
+                        kCommandAppLayoutSecond, second_label.c_str());
+            const std::wstring rule_title = L"Раскладка по умолчанию для " + menu_target_proc;
+            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(app_layout_menu), rule_title.c_str());
+        } else {
+            DestroyMenu(app_layout_menu);
         }
         if (!menu_last_word.empty() && !settings.is_never_convert(menu_last_word)) {
             const std::wstring label = L"Добавить «" + menu_last_word + L"» в исключения";
@@ -432,6 +456,9 @@ struct Tray::Impl {
         AppendMenuW(menu, MF_STRING, kCommandSettings, L"Настройки...");
 
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, checked(settings.check_updates()), kCommandCheckUpdates,
+                    L"Автоматически проверять обновления");
+        AppendMenuW(menu, MF_STRING, kCommandCheckUpdatesNow, L"Проверить обновления сейчас...");
         AppendMenuW(menu, MF_STRING, kCommandAbout, L"О программе RuSwitcher...");
         AppendMenuW(menu, MF_STRING, kCommandExit, L"Выход");
 
@@ -461,6 +488,16 @@ struct Tray::Impl {
             update_indicator(true);
         } else if (id == kCommandExcludeCurrentApp) {
             if (!menu_target_proc.empty()) settings.toggle_excluded_app(menu_target_proc);
+        } else if (id == kCommandAppLayoutNone) {
+            if (!menu_target_proc.empty()) settings.set_app_default_layout(menu_target_proc, AppLayoutRule::None);
+        } else if (id == kCommandAppLayoutFirst) {
+            if (!menu_target_proc.empty()) settings.set_app_default_layout(menu_target_proc, AppLayoutRule::First);
+        } else if (id == kCommandAppLayoutSecond) {
+            if (!menu_target_proc.empty()) settings.set_app_default_layout(menu_target_proc, AppLayoutRule::Second);
+        } else if (id == kCommandCheckUpdates) {
+            settings.set_check_updates(!settings.check_updates());
+        } else if (id == kCommandCheckUpdatesNow) {
+            check_for_updates_async(window, kUpdateResultMessage, RUSWITCHER_VERSION_W, true);
         } else if (id == kCommandAddLastWordException) {
             if (!menu_last_word.empty()) settings.add_never_convert(menu_last_word);
         } else if (id == kCommandClearSessionExceptions) {
@@ -530,7 +567,7 @@ struct Tray::Impl {
             update_indicator(true);
         } else if (id == kCommandAbout) {
             MessageBoxW(nullptr,
-                        L"RuSwitcher для Windows v1.2.1 (Native x64 C++20)\n\n"
+                        L"RuSwitcher для Windows v1.2.2 (Native x64 C++20)\n\n"
                         L"Паритет с RuSwitcher macOS 3.6.0 / 3.6.1d + PR #52 + защита AURA:\n"
                         L"• Офлайн-словари 30 000 EN + 50 000 RU + 200 000+ слов Windows SpellCheck.\n"
                         L"• Слова через дефис («xnj-nj» → «что-то», «gj-heccrb» → «по-русски», #64).\n"

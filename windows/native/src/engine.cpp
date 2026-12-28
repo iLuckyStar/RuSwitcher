@@ -567,9 +567,10 @@ struct Engine::Impl {
             last_foreground_proc = get_window_process_name(new_window);
         }
 
-        if (!settings || !settings->per_app_layout()) return;
+        if (!settings) return;
 
-        if (!last_app_process.empty() && last_app_tid != 0) {
+        const bool track_history = settings->per_app_layout();
+        if (track_history && !last_app_process.empty() && last_app_tid != 0) {
             const HKL prev_layout = GetKeyboardLayout(last_app_tid);
             if (prev_layout) {
                 app_layouts[last_app_process] = prev_layout;
@@ -594,6 +595,16 @@ struct Engine::Impl {
         last_app_tid = target.thread;
 
         if (new_process.empty() || is_remote_desktop_process(new_process)) return;
+
+        // Explicit per-app default layout rules take priority over transient layout history.
+        if (const HKL forced = settings->resolve_app_default_layout(new_process)) {
+            if (forced != target.layout) {
+                switch_layout(forced);
+            }
+            return;
+        }
+
+        if (!track_history) return;
 
         auto it = app_layouts.find(new_process);
         if (it != app_layouts.end() && it->second && it->second != target.layout) {

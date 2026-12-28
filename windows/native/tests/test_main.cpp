@@ -11,6 +11,7 @@
 #include "keystroke_buffer.h"
 #include "settings.h"
 #include "text_fixes.h"
+#include "updater.h"
 
 using namespace ruswitcher;
 
@@ -472,9 +473,45 @@ void test_settings_validation() {
     std::cout << "[PASS] Settings validation & hotkey conflict tests\n";
 }
 
+void test_updater_and_app_rules() {
+    assert(compare_semver(L"1.2.2", L"1.2.1") > 0);
+    assert(compare_semver(L"1.2.10", L"1.2.2") > 0);
+    assert(compare_semver(L"win-v1.2.2", L"1.2.2") == 0);
+    assert(compare_semver(L"v1.1.9", L"1.2.0") < 0);
+
+    UpdateInfo info{};
+    const char* valid_json =
+        "{\n"
+        "  \"version\": \"1.2.3\",\n"
+        "  \"url\": \"https://github.com/iLuckyStar/RuSwitcher/releases/tag/win-v1.2.3\",\n"
+        "  \"notes\": \"line1\\n\\\"quoted\\\" line2\",\n"
+        "  \"sha256\": \"abcdef012345\"\n"
+        "}";
+    assert(parse_version_manifest(valid_json, info));
+    assert(info.version == L"1.2.3");
+    assert(info.url == L"https://github.com/iLuckyStar/RuSwitcher/releases/tag/win-v1.2.3");
+    assert(info.notes == L"line1\n\"quoted\" line2");
+    assert(info.sha256 == L"abcdef012345");
+    assert(!parse_version_manifest("", info));
+    assert(!parse_version_manifest("{\"url\":\"x\"}", info));
+
+    Settings s;
+    constexpr std::wstring_view sentinel = L"zz_unit_test_sentinel.exe";
+    const auto prev = s.app_default_layout(sentinel);
+    s.set_app_default_layout(sentinel, AppLayoutRule::First);
+    assert(s.app_default_layout(sentinel) == AppLayoutRule::First);
+    assert(s.resolve_app_default_layout(sentinel) == s.first_layout());
+    s.set_app_default_layout(sentinel, AppLayoutRule::Second);
+    assert(s.app_default_layout(sentinel) == AppLayoutRule::Second);
+    assert(s.resolve_app_default_layout(sentinel) == s.second_layout());
+    s.set_app_default_layout(sentinel, prev);
+    assert(s.app_default_layout(sentinel) == prev);
+    std::cout << "[PASS] Updater semver/JSON manifest & per-app default layout rule tests\n";
+}
+
 int main() {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    std::cout << "Running RuSwitcher Native v1.2.0 unit tests...\n";
+    std::cout << "Running RuSwitcher Native v1.2.2 unit tests...\n";
     test_brand_words();
     test_freq_dict();
     test_windows_spellchecker_guards();
@@ -488,6 +525,7 @@ int main() {
     test_trigger_routing();
     test_input_safety();
     test_settings_validation();
+    test_updater_and_app_rules();
     CoUninitialize();
     std::cout << "All executed tests passed; " << skipped_tests << " test groups skipped.\n";
     return 0;

@@ -7,6 +7,16 @@ RuSwitcher is an open-source, lightweight, keyboard layout switcher and auto-cor
 
 ---
 
+## [1.2.2] — 2026-12-29
+
+### Early-Boot Resilience (#66), Per-App Default Layout Rules & Update Checker (Native x64 C++20)
+- **Early-boot `ISpellChecker` & blind-dictionary resilience (`dict.cpp`, upstream `#66`):** Replaced permanent `g_factory_attempted` failure caching with a 15 s retry cooldown for both `SpellCheckerFactory` and unreliable `CheckerEntry` instances. In `Dict::is_blind_dictionary()`, re-probes the target dictionary once `en-US` answers so waking spellcheck services cannot poison `g_blind_cache` with `blind=true`.
+- **Per-app default layout rules (`settings.h`, `settings.cpp`, `engine.cpp`, `tray.cpp`):** Added `AppLayoutRule` (`None`/`First`/`Second`) persisted in `HKCU\Software\RuSwitcher\AppDefaultLayouts` (`proc.exe=1|2`). Explicit per-app rules override transient `PerAppLayout` history on foreground switch and are configurable directly from the tray menu (`Раскладка по умолчанию для <app.exe>`).
+- **Lightweight WinHTTP update checker (`updater.h`, `updater.cpp`, `main.cpp`, `tray.cpp`, `CMakeLists.txt`):** Fetches `windows/version.json` over HTTPS via WinHTTP (5 s timeout, 64 KB cap, zero external deps) 10 s after launch and daily; adds tray toggle `Автоматически проверять обновления` and manual trigger `Проверить обновления сейчас...`, opening validated `https://github.com/iLuckyStar/RuSwitcher/` release URLs on user consent.
+- **Unit tests (`tests/test_main.cpp`):** Added `test_updater_and_app_rules()` covering `compare_semver()`, `parse_version_manifest()`, and `Settings::app_default_layout()` round-trip persistence.
+
+---
+
 ## [1.2.1] — 2026-12-23
 
 ### Double-Ctrl Hotfix (Native x64 C++20)

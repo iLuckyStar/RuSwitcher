@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
 project(RuSwitcherNative LANGUAGES CXX)
 
-set(RUSWITCHER_VERSION "1.2.1" CACHE STRING "Display version embedded in RuSwitcher.exe")
-set(RUSWITCHER_VERSION_NUMERIC "1.2.1.0" CACHE STRING "Four-part numeric Windows version")
+set(RUSWITCHER_VERSION "1.2.2" CACHE STRING "Display version embedded in RuSwitcher.exe")
+set(RUSWITCHER_VERSION_NUMERIC "1.2.2.0" CACHE STRING "Four-part numeric Windows version")
 
 if(NOT RUSWITCHER_VERSION_NUMERIC MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$")
     message(FATAL_ERROR "RUSWITCHER_VERSION_NUMERIC must contain four numeric components")
@@ -30,12 +30,13 @@ add_executable(RuSwitcherNative WIN32
     src/settings_dialog.cpp
     src/text_fixes.cpp
     src/tray.cpp
+    src/updater.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/generated/resources.rc
 )
 
 target_compile_features(RuSwitcherNative PRIVATE cxx_std_20)
-target_compile_definitions(RuSwitcherNative PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(RuSwitcherNative PRIVATE user32 gdi32 shell32 advapi32 ole32 comctl32 uiautomationcore wtsapi32)
+target_compile_definitions(RuSwitcherNative PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX RUSWITCHER_VERSION_W=L\"${RUSWITCHER_VERSION}\")
+target_link_libraries(RuSwitcherNative PRIVATE user32 gdi32 shell32 advapi32 ole32 comctl32 uiautomationcore wtsapi32 winhttp)
 
 if(MSVC)
     target_compile_options(RuSwitcherNative PRIVATE /utf-8 /permissive- /W4
@@ -61,11 +62,12 @@ add_executable(RuSwitcherNativeTests
     src/freq_dict.cpp
     src/text_fixes.cpp
     src/input_safety.cpp
+    src/updater.cpp
 )
 target_compile_features(RuSwitcherNativeTests PRIVATE cxx_std_20)
 target_compile_definitions(RuSwitcherNativeTests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(RuSwitcherNativeTests PRIVATE src)
-target_link_libraries(RuSwitcherNativeTests PRIVATE user32 ole32 advapi32 uiautomationcore)
+target_link_libraries(RuSwitcherNativeTests PRIVATE user32 ole32 advapi32 uiautomationcore winhttp)
 if(MSVC)
     target_compile_options(RuSwitcherNativeTests PRIVATE /utf-8 /permissive- /W4)
     set_target_properties(RuSwitcherNativeTests PROPERTIES

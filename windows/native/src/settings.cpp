@@ -259,8 +259,21 @@ Settings::Settings() noexcept {
         auto_in_code_editors_ = read_bool(key, L"AutoInCodeEditors", auto_in_code_editors_);
         tray_layout_badge_ = read_bool(key, L"TrayLayoutBadge", tray_layout_badge_);
         diagnostic_log_ = read_bool(key, L"DiagnosticLog", diagnostic_log_);
+        check_updates_ = read_bool(key, L"CheckUpdates", check_updates_);
         never_convert_ = read_multi_sz(key, L"NeverConvert");
         excluded_apps_ = read_multi_sz(key, L"ExcludedApps");
+        for (const auto& entry : read_multi_sz(key, L"AppDefaultLayouts")) {
+            const auto eq = entry.find(L'=');
+            if (eq == std::wstring::npos || eq == 0 || eq + 1 >= entry.size()) continue;
+            const std::wstring proc = normalize_token(std::wstring_view(entry).substr(0, eq));
+            const std::wstring val = normalize_token(std::wstring_view(entry).substr(eq + 1));
+            if (proc.empty()) continue;
+            if (val == L"1" || val == L"first") {
+                app_default_layouts_[proc] = AppLayoutRule::First;
+            } else if (val == L"2" || val == L"second") {
+                app_default_layouts_[proc] = AppLayoutRule::Second;
+            }
+        }
         saved_first = read_layout(key, L"FirstLayout");
         saved_second = read_layout(key, L"SecondLayout");
         RegCloseKey(key);
@@ -515,6 +528,54 @@ bool Settings::is_excluded_app(std::wstring_view process_name) const noexcept {
         return std::find(excluded_apps_.begin(), excluded_apps_.end(), norm) != excluded_apps_.end();
     } catch (...) {
         return false;
+    }
+}
+
+void Settings::set_check_updates(bool value) noexcept {
+    check_updates_ = value;
+    save_bool(L"CheckUpdates", value);
+}
+
+AppLayoutRule Settings::app_default_layout(std::wstring_view process_name) const noexcept {
+    if (process_name.empty() || app_default_layouts_.empty()) return AppLayoutRule::None;
+    try {
+        const auto norm = normalize_token(process_name);
+        auto it = app_default_layouts_.find(norm);
+        return it != app_default_layouts_.end() ? it->second : AppLayoutRule::None;
+    } catch (...) {
+        return AppLayoutRule::None;
+    }
+}
+
+void Settings::set_app_default_layout(std::wstring_view process_name, AppLayoutRule rule) noexcept {
+    if (process_name.empty()) return;
+    try {
+        const auto norm = normalize_token(process_name);
+        if (norm.empty()) return;
+        if (rule == AppLayoutRule::None) {
+            app_default_layouts_.erase(norm);
+        } else {
+            app_default_layouts_[norm] = rule;
+        }
+        std::vector<std::wstring> items;
+        items.reserve(app_default_layouts_.size());
+        for (const auto& [proc, r] : app_default_layouts_) {
+            if (r == AppLayoutRule::First) items.push_back(proc + L"=1");
+            else if (r == AppLayoutRule::Second) items.push_back(proc + L"=2");
+        }
+        std::sort(items.begin(), items.end());
+        save_multi_sz(L"AppDefaultLayouts", items);
+    } catch (...) {}
+}
+
+HKL Settings::resolve_app_default_layout(std::wstring_view process_name) const noexcept {
+    switch (app_default_layout(process_name)) {
+        case AppLayoutRule::First:
+            return first_layout_;
+        case AppLayoutRule::Second:
+            return second_layout_;
+        default:
+            return nullptr;
     }
 }
 

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "keystroke_buffer.h"
@@ -40,6 +41,12 @@ enum class ShortWordMode : uint32_t {
     Off = 0,
     PreviousWords = 1,
     NeighborWords = 2
+};
+
+enum class AppLayoutRule : uint8_t {
+    None = 0,
+    First = 1,
+    Second = 2
 };
 
 struct LayoutChoice {
@@ -132,6 +139,17 @@ public:
     bool diagnostic_log() const noexcept { return diagnostic_log_; }
     void set_diagnostic_log(bool value) noexcept;
 
+    bool check_updates() const noexcept { return check_updates_; }
+    void set_check_updates(bool value) noexcept;
+
+    // Explicit per-app default layout rules (HKCU\Software\RuSwitcher\AppDefaultLayouts REG_MULTI_SZ: "proc.exe=1|2")
+    AppLayoutRule app_default_layout(std::wstring_view process_name) const noexcept;
+    void set_app_default_layout(std::wstring_view process_name, AppLayoutRule rule) noexcept;
+    HKL resolve_app_default_layout(std::wstring_view process_name) const noexcept;
+    const std::unordered_map<std::wstring, AppLayoutRule>& app_default_layouts() const noexcept {
+        return app_default_layouts_;
+    }
+
     // User word exceptions (HKCU\Software\RuSwitcher\NeverConvert REG_MULTI_SZ)
     const std::vector<std::wstring>& never_convert() const noexcept { return never_convert_; }
     void set_never_convert(std::vector<std::wstring> words) noexcept;
@@ -179,8 +197,10 @@ private:
     bool auto_in_code_editors_{false};
     bool tray_layout_badge_{true};
     bool diagnostic_log_{false};
+    bool check_updates_{true};
     std::vector<std::wstring> never_convert_;
     std::vector<std::wstring> excluded_apps_;
+    std::unordered_map<std::wstring, AppLayoutRule> app_default_layouts_;
 
     void save_layout(const wchar_t* name, HKL value) noexcept;
     void save_bool(const wchar_t* name, bool value) noexcept;

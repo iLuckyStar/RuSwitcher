@@ -1,13 +1,18 @@
 #include <objbase.h>
 #include <ole2.h>
+#include <shellapi.h>
 #include <windows.h>
 #include <wtsapi32.h>
+
+#include <memory>
+#include <string>
 
 #include "diagnostics.h"
 #include "dict.h"
 #include "engine.h"
 #include "settings.h"
 #include "tray.h"
+#include "updater.h"
 
 namespace {
 constexpr UINT kTriggerMessage = WM_APP + 1;
@@ -19,11 +24,15 @@ constexpr UINT kInstantMessage = WM_APP + 7;
 constexpr UINT kInputMessage = WM_APP + 8;
 constexpr UINT kShowSettingsMessage = WM_APP + 9;
 constexpr UINT kEmptyCheckMessage = WM_APP + 10;
+constexpr UINT kUpdateResultMessage = WM_APP + 21;
 constexpr UINT_PTR kHookRecoveryTimerId = 2;
+constexpr UINT_PTR kStartupUpdateTimerId = 3;
+constexpr UINT_PTR kDailyUpdateTimerId = 4;
 constexpr wchar_t kMessageWindowClass[] = L"RuSwitcher.Native.MessageWindow";
 
 ruswitcher::Engine* g_engine{};
 ruswitcher::Tray* g_tray{};
+ruswitcher::Settings* g_settings{};
 
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) noexcept {
     if (message == kShowSettingsMessage && g_tray) {
@@ -64,6 +73,41 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         g_engine->on_empty_check(static_cast<std::uint64_t>(wparam));
         return 0;
     }
+    if (message == kUpdateResultMessage) {
+        std::unique_ptr<ruswitcher::UpdateCheckResult> res(
+            reinterpret_cast<ruswitcher::UpdateCheckResult*>(lparam));
+        if (!res) return 0;
+        if (res->has_update) {
+            std::wstring text = L"Доступна новая версия RuSwitcher: v" + res->info.version +
+                                L" (установлена v" + RUSWITCHER_VERSION_W + L").\n\n";
+            if (!res->info.notes.empty()) {
+                text += res->info.notes + L"\n\n";
+            }
+            text += L"Открыть страницу загрузки на GitHub?";
+            if (MessageBoxW(nullptr, text.c_str(), L"RuSwitcher: доступно обновление",
+                            MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+                const std::wstring prefix = L"https://github.com/iLuckyStar/RuSwitcher/";
+                const std::wstring url =
+                    (res->info.url.rfind(prefix, 0) == 0)
+                        ? res->info.url
+                        : L"https://github.com/iLuckyStar/RuSwitcher/releases/latest";
+                ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+        } else if (res->manual) {
+            if (res->network_ok) {
+                const std::wstring text =
+                    L"У вас установлена актуальная версия RuSwitcher v" +
+                    std::wstring(RUSWITCHER_VERSION_W) + L".";
+                MessageBoxW(nullptr, text.c_str(), L"RuSwitcher: обновления",
+                            MB_OK | MB_ICONINFORMATION);
+            } else {
+                MessageBoxW(nullptr,
+                            L"Не удалось проверить обновления на GitHub. Проверьте подключение к интернету.",
+                            L"RuSwitcher: обновления", MB_OK | MB_ICONWARNING);
+            }
+        }
+        return 0;
+    }
     if (message == WM_POWERBROADCAST) {
         if (wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND) {
             SetTimer(window, kHookRecoveryTimerId, 1500, nullptr);
@@ -82,6 +126,19 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 KillTimer(window, kHookRecoveryTimerId);
                 g_engine->reinstall_hooks();
                 if (g_tray) g_tray->update_indicator();
+            }
+            return 0;
+        }
+        if (wparam == kStartupUpdateTimerId) {
+            KillTimer(window, kStartupUpdateTimerId);
+            if (g_settings && g_settings->check_updates()) {
+                ruswitcher::check_for_updates_async(window, kUpdateResultMessage, RUSWITCHER_VERSION_W, false);
+            }
+            return 0;
+        }
+        if (wparam == kDailyUpdateTimerId) {
+            if (g_settings && g_settings->check_updates()) {
+                ruswitcher::check_for_updates_async(window, kUpdateResultMessage, RUSWITCHER_VERSION_W, false);
             }
             return 0;
         }
@@ -138,9 +195,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     ruswitcher::init_diagnostics();
     ruswitcher::Settings settings;
+    g_settings = &settings;
     // Warm up offline 80k frequency dictionaries and Windows SpellChecker before first keystroke.
     ruswitcher::Dict::warm_up();
-    ruswitcher::log_event(L"startup: RuSwitcher v1.2.1 initialized");
+    ruswitcher::log_event(L"startup: RuSwitcher v1.2.2 initialized");
 
     const BOOL session_notif = WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION);
 
@@ -174,6 +232,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
 
     SetTimer(window, 1, 200, nullptr);
+    SetTimer(window, kStartupUpdateTimerId, 10000, nullptr);
+    SetTimer(window, kDailyUpdateTimerId, 86400000, nullptr);
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         TranslateMessage(&message);
@@ -182,8 +242,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     KillTimer(window, 1);
     KillTimer(window, kHookRecoveryTimerId);
+    KillTimer(window, kStartupUpdateTimerId);
+    KillTimer(window, kDailyUpdateTimerId);
     g_tray = nullptr;
     g_engine = nullptr;
+    g_settings = nullptr;
     if (session_notif) WTSUnRegisterSessionNotification(window);
     DestroyWindow(window);
     if (SUCCEEDED(com)) OleUninitialize();
